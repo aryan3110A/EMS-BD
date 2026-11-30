@@ -84,6 +84,8 @@ export const SamplingStatus = {
   TESTING_IN_PROGRESS: 'TESTING_IN_PROGRESS',
   /** Result entered and passing, but not yet approved for dispatch (PDF 22.11.26 §12.3) */
   RESULT_RECEIVED: 'RESULT_RECEIVED',
+  /** Result entered as failed; rejection handling (Move to Rejected Sampling Inventory) still pending */
+  RESULT_FAILED: 'RESULT_FAILED',
   PASSED: 'PASSED',
   FAILED: 'FAILED',
   REPROCESSING_REQUIRED: 'REPROCESSING_REQUIRED',

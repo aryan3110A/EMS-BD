@@ -24,7 +24,9 @@ import {
   deriveState,
   FulfilmentStatus,
   MANDATORY_DETAIL_FIELDS,
+  nextAction,
   POST_DISPATCH_STAGES,
+  READY_TO_SHIP_STAGES,
   STAGE_LABELS,
   WorkflowAction,
   type FulfilmentLine,
@@ -77,13 +79,10 @@ type LoadedSample = Prisma.SampleRecordGetPayload<object>;
 const ACTION_LABELS: Record<string, string> = {
   [WorkflowAction.UPDATE_DETAILS]: 'Container details updated',
   [WorkflowAction.CORRECT_DETAILS_AFTER_DISPATCH]: 'Container details corrected after dispatch',
-  [WorkflowAction.PROCEED_TO_SAMPLING]: 'Proceeded to sampling',
-  [WorkflowAction.MARK_SAMPLE_SENT]: 'Sample collected / sent',
-  [WorkflowAction.MARK_AWAITING_RESULT]: 'Sample submitted — awaiting result',
-  [WorkflowAction.RECORD_RESULT]: 'Sampling result recorded',
-  [WorkflowAction.APPROVE_SAMPLING]: 'Sampling approved for dispatch',
-  [WorkflowAction.MARK_READY_FOR_DISPATCH]: 'Marked ready for dispatch',
-  [WorkflowAction.MARK_DISPATCHED]: 'Container dispatched',
+  [WorkflowAction.MARK_SAMPLE_SENT]: 'Marked as sent for sampling',
+  [WorkflowAction.RECORD_RESULT]: 'Sampling result updated',
+  [WorkflowAction.MOVE_TO_REJECTED]: 'Rejected material moved to Rejected Sampling Inventory',
+  [WorkflowAction.CONFIRM_DISPATCH]: 'Container loading & dispatch confirmed',
   [WorkflowAction.MARK_REACHED_PORT]: 'Container reached port',
   [WorkflowAction.MARK_SHIPPED]: 'Container shipped',
   [WorkflowAction.PUT_ON_HOLD]: 'Container put on hold',
@@ -204,7 +203,7 @@ export class ContainerWorkflowService {
       details: c,
       sampling: this.samplingFor(c),
       samples: row.samples,
-      readyForDispatchAt: c.readyForDispatchAt,
+      loadingDate: c.loadingDate,
       dispatchedAt: c.dispatchedAt,
     });
   }
@@ -212,11 +211,26 @@ export class ContainerWorkflowService {
   // ── Sync: recompute and persist stage + timestamps ────────────────────
 
   async sync(tx: Tx, containerId: string, userId: string | null, remark?: string): Promise<SyncResult | null> {
-    const [row] = await this.load(tx, { id: containerId });
+    let [row] = await this.load(tx, { id: containerId });
     if (!row) return null;
     const c = row.container;
-    const state = this.stateOf(row);
+    let state = this.stateOf(row);
     const now = new Date();
+
+    // PDF 29.11.26 §6.1: once a sampling-required container is fully packed/fulfilled, its
+    // sampling record(s) are created automatically (status "Sampling Pending").
+    if (
+      state.fulfilment.status === FulfilmentStatus.FULFILLED &&
+      state.samplingRequired &&
+      state.dispatchStatus !== 'DISPATCHED' &&
+      c.containerStatus !== ContainerStatus.ON_HOLD &&
+      !row.samples.some((x) => x.status !== SamplingStatus.FAILED)
+    ) {
+      await this.createSamples(tx, row);
+      [row] = await this.load(tx, { id: containerId });
+      state = this.stateOf(row);
+    }
+
     const counted = row.allocations.filter((a) => COUNTED_ALLOCATION_STATUSES.includes(a.status));
     const isFulfilled = state.fulfilment.status === FulfilmentStatus.FULFILLED;
     const detailsComplete = state.details.status === 'COMPLETED';
@@ -227,21 +241,9 @@ export class ContainerWorkflowService {
     if (!isFulfilled && c.fulfilledAt && !POST_DISPATCH_STAGES.includes(state.stage)) data.fulfilledAt = null;
     if (detailsComplete && !c.detailsCompletedAt) data.detailsCompletedAt = now;
     if (!detailsComplete && c.detailsCompletedAt) data.detailsCompletedAt = null;
-    let revalidated = false;
-    if (c.readyForDispatchAt && !state.readyStillValid && state.dispatchStatus !== 'DISPATCHED') {
-      data.readyForDispatchAt = null;
-      data.readyForDispatchById = null;
-      revalidated = true;
-    }
     if (state.stage !== c.containerStatus) data.containerStatus = state.stage;
-
-    if (Object.keys(data).length) {
-      await tx.contractContainer.update({ where: { id: containerId }, data });
-    }
+    if (Object.keys(data).length) await tx.contractContainer.update({ where: { id: containerId }, data });
     if (state.stage !== c.containerStatus) {
-      const why = revalidated
-        ? 'Dispatch readiness revalidated (fulfilment, details or sampling requirement changed)'
-        : remark || 'Status recalculated';
       await tx.containerStatusHistory.create({
         data: {
           containerId,
@@ -249,7 +251,7 @@ export class ContainerWorkflowService {
           fromStatus: c.containerStatus,
           toStatus: state.stage,
           updatedById: userId,
-          remarks: why,
+          remarks: remark || 'Status recalculated',
         },
       });
     }
@@ -263,6 +265,26 @@ export class ContainerWorkflowService {
       becameFulfilled: isFulfilled && !c.fulfilledAt,
       state,
     };
+  }
+
+  private async createSamples(tx: Tx, row: { container: LoadedContainer; allocations: LoadedAllocation[] }) {
+    const c = row.container;
+    const productIds = [...new Set(this.lines(c, row.allocations).map((l) => l.productId))];
+    for (const productId of productIds) {
+      const alloc = row.allocations.find((a) => a.productId === productId && COUNTED_ALLOCATION_STATUSES.includes(a.status));
+      await tx.sampleRecord.create({
+        data: {
+          contractId: c.contractId,
+          containerId: c.id,
+          productId,
+          allocationId: alloc?.id,
+          productionRunId: alloc?.productionRunId || null,
+          processedLotId: alloc?.processedLotId || null,
+          status: SamplingStatus.READY_FOR_SAMPLING,
+        },
+      });
+    }
+    await tx.contractContainer.update({ where: { id: c.id }, data: { samplingStartedAt: new Date() } });
   }
 
   async syncContract(tx: Tx, contractId: string, userId: string | null, remark?: string) {
@@ -311,11 +333,17 @@ export class ContainerWorkflowService {
     return new Map(users.map((u) => [u.id, u.name]));
   }
 
+  private async plantNames() {
+    const locs = await this.prisma.inventoryLocation.findMany({ select: { id: true, name: true } });
+    return new Map(locs.map((l) => [l.id, l.name]));
+  }
+
   private buildView(
     row: { container: LoadedContainer; allocations: LoadedAllocation[]; samples: LoadedSample[] },
     role: string,
     names: Map<string, string>,
     history: { toStatus: string; createdAt: Date }[] = [],
+    plants: Map<string, string> = new Map(),
   ) {
     const c = row.container;
     const state = this.stateOf(row);
@@ -328,14 +356,22 @@ export class ContainerWorkflowService {
       const h = [...history].reverse().find((x) => stages.includes(x.toStatus));
       return h ? h.createdAt : null;
     };
-    const currentSamples = row.samples.filter((s) => s.status !== SamplingStatus.FAILED);
-    const latest = (currentSamples.length ? currentSamples : row.samples).slice(-1)[0];
+    const open = row.samples.filter((s) => s.status !== SamplingStatus.FAILED);
+    const latest = (open.length ? open : row.samples).slice(-1)[0];
     const packaging = c.products.length
       ? c.products.map((p) => p.packagingSize?.label || p.packagingType?.name || p.packingDescription).filter(Boolean).join(', ')
       : c.packagingSize?.label || c.packagingType?.name || c.packingDescription || null;
-    const productLabel = c.products.length
-      ? c.products.map((p) => p.product?.name).filter(Boolean).join(', ')
-      : c.product?.name;
+    const productLabel = c.products.length ? c.products.map((p) => p.product?.name).filter(Boolean).join(', ') : c.product?.name;
+    const unitIds = new Set(
+      row.allocations
+        .filter((a) => COUNTED_ALLOCATION_STATUSES.includes(a.status))
+        .map((a) => a.processedLot?.plantId || a.productionRun?.plantId)
+        .filter(Boolean) as string[],
+    );
+    const productionUnit = [...unitIds].map((id) => plants.get(id) || id).join(', ') || null;
+    const productionUnitIds = [...unitIds];
+    const actions = allowedActions(state, role);
+    const next = nextAction(state.stage, actions);
 
     return {
       containerId: c.id,
@@ -352,9 +388,13 @@ export class ContainerWorkflowService {
         destinationPort: c.destinationPort?.name || c.contract.destinationPort?.name || null,
         euClassification: sampling.euClassification,
         packaging,
+        packingInstructions: [c.packingDescription, c.productRemarks].filter(Boolean).join(' · ') || null,
+        remarks: c.commercialRemarks || c.productRemarks || null,
         requiredKg: state.fulfilment.requiredKg,
         expectedShipmentDate: c.expectedShipmentDate,
       },
+      productionUnit,
+      productionUnitIds,
       fulfilment: {
         ...state.fulfilment,
         lines,
@@ -377,6 +417,7 @@ export class ContainerWorkflowService {
         factorySealNo: c.factorySealNo,
         shippingLineName: c.shippingLineName,
         shippingLineSealNo: c.shippingLineSealNo,
+        loadingDate: c.loadingDate,
         remarks: c.containerDetailsRemarks,
         updatedAt: c.detailsUpdatedAt,
         updatedBy: c.detailsUpdatedById ? names.get(c.detailsUpdatedById) || null : null,
@@ -385,10 +426,9 @@ export class ContainerWorkflowService {
         required: state.samplingRequired,
         reason: sampling.reason,
         status: state.samplingStatus,
-        samplingDate: latest?.collectionDate || null,
+        sentAt: latest?.collectionDate || null,
         resultStatus: latest?.result || null,
         resultDate: latest?.resultDate || null,
-        approvedAt: latest?.approvedAt || null,
         records: row.samples.map((s) => ({
           id: s.id,
           productId: s.productId,
@@ -400,7 +440,7 @@ export class ContainerWorkflowService {
           collectionDate: s.collectionDate,
           resultDate: s.resultDate,
           reportReference: s.reportReference,
-          approvedAt: s.approvedAt,
+          rejectedAt: s.rejectedAt,
           remarks: s.remarks,
           updatedBy: s.updatedById ? names.get(s.updatedById) || null : null,
           createdAt: s.createdAt,
@@ -408,8 +448,6 @@ export class ContainerWorkflowService {
       },
       dispatch: {
         status: state.dispatchStatus,
-        readyForDispatchAt: c.readyForDispatchAt,
-        readyBy: c.readyForDispatchById ? names.get(c.readyForDispatchById) || null : null,
         dispatchedAt: c.dispatchedAt,
         dispatchedBy: c.dispatchedById ? names.get(c.dispatchedById) || null : null,
         dispatchRemarks: c.dispatchRemarks,
@@ -419,19 +457,17 @@ export class ContainerWorkflowService {
         daysSinceFirstAllocation: daysSince(c.firstAllocatedAt || row.allocations[0]?.allocationDate, until),
         daysSinceFullFulfilment: daysSince(c.fulfilledAt, until),
         daysWaitingForSampling:
-          state.samplingRequired &&
-          [ContainerSamplingStatus.NOT_STARTED, ContainerSamplingStatus.PENDING].includes(state.samplingStatus as any) &&
-          state.fulfilment.status === FulfilmentStatus.FULFILLED
-            ? daysSince(enteredStageAt([ContainerStatus.READY_FOR_SAMPLING]) || c.detailsCompletedAt || c.fulfilledAt)
+          state.samplingRequired && state.stage === ContainerStatus.READY_FOR_SAMPLING
+            ? daysSince(enteredStageAt([ContainerStatus.READY_FOR_SAMPLING]) || c.fulfilledAt)
             : null,
-        daysAwaitingResult: [ContainerSamplingStatus.SAMPLE_SENT, ContainerSamplingStatus.AWAITING_RESULT].includes(
-          state.samplingStatus as any,
-        )
-          ? daysSince(latest?.collectionDate || enteredStageAt([ContainerStatus.SAMPLE_SENT, ContainerStatus.AWAITING_SAMPLING_RESULT]))
+        daysAwaitingResult: state.stage === ContainerStatus.SAMPLE_SENT ? daysSince(latest?.collectionDate) : null,
+        daysAwaitingContainer: ([ContainerStatus.AWAITING_CONTAINER, ContainerStatus.CONTAINER_LOADING] as string[]).includes(state.stage)
+          ? daysSince(enteredStageAt([ContainerStatus.AWAITING_CONTAINER, ContainerStatus.CONTAINER_LOADING]) || c.fulfilledAt)
           : null,
-        daysReadyForDispatch: state.stage === ContainerStatus.READY_FOR_DISPATCH ? daysSince(c.readyForDispatchAt) : null,
       },
-      availableActions: allowedActions(state, role),
+      availableActions: actions,
+      nextAction: next.action,
+      nextActionLabel: next.label,
     };
   }
 
@@ -453,10 +489,11 @@ export class ContainerWorkflowService {
         ...r.samples.map((s) => s.updatedById),
       ]),
     );
+    const plants = await this.plantNames();
     return rows.map((r) => {
       const h = history.filter((x) => x.containerId === r.container.id);
       return {
-        ...this.buildView(r, user.role, names, h),
+        ...this.buildView(r, user.role, names, h, plants),
         history: h
           .slice()
           .reverse()
@@ -485,9 +522,8 @@ export class ContainerWorkflowService {
     const allowed = allowedActions(state, user.role);
     if (!allowed.includes(dto.action as WorkflowAction)) {
       throw new BadRequestException(
-        `"${dto.action.replace(/_/g, ' ').toLowerCase()}" is not available while the container is "${
-          STAGE_LABELS[state.stage] || state.stage
-        }"` + (allowed.length ? `. Available: ${allowed.map((a) => a.replace(/_/g, ' ').toLowerCase()).join(', ')}` : ''),
+        `"${dto.action.replace(/_/g, ' ').toLowerCase()}" is not available while the container is "${STAGE_LABELS[state.stage] || state.stage}"` +
+          (allowed.length ? `. Available: ${allowed.map((a) => a.replace(/_/g, ' ').toLowerCase()).join(', ')}` : ''),
       );
     }
     const c = row.container;
@@ -496,62 +532,69 @@ export class ContainerWorkflowService {
 
     const result = await this.prisma.$transaction(
       async (tx) => {
+        // Serialise actions on the same container so two users can't double-apply (PDF §16)
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${containerId}))`;
+        const [fresh] = await this.load(tx, { id: containerId });
+        const freshState = this.stateOf(fresh);
+        if (!allowedActions(freshState, user.role).includes(dto.action as WorkflowAction)) {
+          throw new BadRequestException('The container changed while you were working. Refresh and try again.');
+        }
         switch (dto.action) {
           case WorkflowAction.UPDATE_DETAILS:
           case WorkflowAction.CORRECT_DETAILS_AFTER_DISPATCH:
-            await this.applyDetails(tx, c, dto, user, dto.action === WorkflowAction.CORRECT_DETAILS_AFTER_DISPATCH);
-            break;
-          case WorkflowAction.PROCEED_TO_SAMPLING:
-            await this.startSampling(tx, row);
+            await this.applyDetails(tx, c, dto, user, dto.action === WorkflowAction.CORRECT_DETAILS_AFTER_DISPATCH, false);
             break;
           case WorkflowAction.MARK_SAMPLE_SENT:
-            await this.updateCurrentSamples(tx, row.samples, {
+            await this.updateCurrentSamples(tx, fresh.samples, {
               status: SamplingStatus.SAMPLE_COLLECTED,
-              collectionDate: dto.samplingDate ? new Date(dto.samplingDate) : now,
+              collectionDate: now, // date and time recorded automatically (§6.1)
               samplingType: dto.samplingType?.trim() || null,
               sampleReference: dto.sampleReference?.trim() || null,
               remarks: dto.remarks?.trim() || null,
               updatedById: user.sub,
             });
             break;
-          case WorkflowAction.MARK_AWAITING_RESULT:
-            await this.updateCurrentSamples(tx, row.samples, {
-              status: SamplingStatus.TESTING_IN_PROGRESS,
-              testingAgency: dto.testingAgency?.trim() || undefined,
-              updatedById: user.sub,
-            });
-            break;
           case WorkflowAction.RECORD_RESULT: {
-            if (!dto.result) throw new BadRequestException('Result (PASSED or FAILED) is required');
-            const current = row.samples.filter((s) => s.status !== SamplingStatus.FAILED);
-            for (const s of current) {
-              await this.recordSampleResult(tx, s, {
-                result: dto.result,
-                resultDate: dto.resultDate ? new Date(dto.resultDate) : now,
-                reportReference: dto.resultReference?.trim() || null,
-                testingAgency: dto.testingAgency?.trim() || undefined,
-                remarks: dto.remarks?.trim() || null,
-              }, user.sub);
+            if (!dto.result) throw new BadRequestException('Select Sampling Passed or Sampling Failed');
+            for (const sm of fresh.samples.filter((x) => x.status !== SamplingStatus.FAILED)) {
+              await this.recordSampleResult(
+                tx,
+                sm,
+                {
+                  result: dto.result,
+                  resultDate: dto.resultDate ? new Date(dto.resultDate) : now,
+                  reportReference: dto.resultReference?.trim() || null,
+                  testingAgency: dto.testingAgency?.trim() || undefined,
+                  remarks: dto.remarks?.trim() || null,
+                },
+                user.sub,
+              );
+            }
+            // Option B (§6.3): sampling passed and the physical container is already at the factory
+            if (dto.result === 'PASSED' && dto.containerReady === 'FILLING') {
+              await tx.contractContainer.update({ where: { id: c.id }, data: { loadingDate: c.loadingDate || now } });
             }
             break;
           }
-          case WorkflowAction.APPROVE_SAMPLING:
-            await this.updateCurrentSamples(tx, row.samples, {
-              status: SamplingStatus.PASSED,
-              approvedAt: now,
-              approvedById: user.sub,
-              updatedById: user.sub,
-            });
+          case WorkflowAction.MOVE_TO_REJECTED:
+            if (!dto.remarks?.trim()) throw new BadRequestException('Sampling rejection remarks are required');
+            for (const sm of fresh.samples.filter((x) => x.status === SamplingStatus.RESULT_FAILED)) {
+              await this.applySampleFailure(tx, sm, user.sub, dto.remarks.trim());
+              await tx.sampleRecord.update({
+                where: { id: sm.id },
+                data: { status: SamplingStatus.FAILED, rejectedAt: now, rejectedById: user.sub, remarks: dto.remarks.trim(), updatedById: user.sub },
+              });
+            }
             break;
-          case WorkflowAction.MARK_READY_FOR_DISPATCH:
-            await tx.contractContainer.update({
-              where: { id: c.id },
-              data: { readyForDispatchAt: now, readyForDispatchById: user.sub },
-            });
+          case WorkflowAction.CONFIRM_DISPATCH: {
+            // Details are mandatory only now, at dispatch (§7.3). Details sent with the request are saved first.
+            await this.applyDetails(tx, c, dto, user, false, true);
+            const [after] = await this.load(tx, { id: containerId });
+            const missing = this.stateOf(after).details.missing;
+            if (missing.length) throw new BadRequestException(`Cannot dispatch yet. Missing: ${missing.join(', ')}`);
+            await this.dispatch(tx, after, dto, user);
             break;
-          case WorkflowAction.MARK_DISPATCHED:
-            await this.dispatch(tx, row, dto, user);
-            break;
+          }
           case WorkflowAction.MARK_REACHED_PORT:
             await tx.contractContainer.update({ where: { id: c.id }, data: { containerStatus: ContainerStatus.REACHED_PORT } });
             await this.historyRow(tx, c, ContainerStatus.REACHED_PORT, user.sub, remark);
@@ -573,10 +616,7 @@ export class ContainerWorkflowService {
             await this.historyRow(tx, c, ContainerStatus.ON_HOLD, user.sub, `${ACTION_LABELS[dto.action]} — ${dto.reason.trim()}`);
             break;
           case WorkflowAction.RELEASE_HOLD:
-            await tx.contractContainer.update({
-              where: { id: c.id },
-              data: { containerStatus: ContainerStatus.AWAITING_FULFILMENT },
-            });
+            await tx.contractContainer.update({ where: { id: c.id }, data: { containerStatus: ContainerStatus.AWAITING_FULFILMENT } });
             break;
           default:
             throw new BadRequestException('Unknown action');
@@ -586,9 +626,7 @@ export class ContainerWorkflowService {
       { maxWait: 10000, timeout: 30000 },
     );
 
-    if (result && result.previousStage !== result.stage) {
-      await this.notifyStage(result, user);
-    }
+    if (result && result.previousStage !== result.stage) await this.notifyStage(result, user);
     const [view] = (await this.getContractWorkflow(contractId, user)).filter((v) => v.containerId === containerId);
     return view;
   }
@@ -600,22 +638,25 @@ export class ContainerWorkflowService {
     });
   }
 
-  private async applyDetails(tx: Tx, c: LoadedContainer, dto: ContainerWorkflowActionDto, user: JwtPayload, correction: boolean) {
-    if (correction && !dto.reason?.trim()) {
-      throw new BadRequestException('A reason is required to correct details after dispatch');
-    }
-    const fields: [keyof ContainerWorkflowActionDto & string, string][] = [
-      ...MANDATORY_DETAIL_FIELDS.map(([k, l]) => [k, l] as [any, string]),
-      ['remarks', 'Container Details Remarks'],
-    ];
+  /** Saves container details (partial saves allowed). Starting to enter details starts "Container Loading". */
+  private async applyDetails(
+    tx: Tx,
+    c: LoadedContainer,
+    dto: ContainerWorkflowActionDto,
+    user: JwtPayload,
+    correction: boolean,
+    allowUnchanged: boolean,
+  ) {
+    if (correction && !dto.reason?.trim()) throw new BadRequestException('A reason is required to correct details after dispatch');
+    const fields: [string, string][] = [...MANDATORY_DETAIL_FIELDS.map(([k, l]) => [k, l] as [string, string]), ['remarks', 'Container Details Remarks']];
     const data: Record<string, unknown> = {};
     const audit: Prisma.ContractAuditLogCreateManyInput[] = [];
     for (const [key, label] of fields) {
-      const incoming = dto[key];
+      const incoming = (dto as unknown as Record<string, unknown>)[key];
       if (incoming === undefined) continue;
       const column = key === 'remarks' ? 'containerDetailsRemarks' : key;
       const next = typeof incoming === 'string' ? incoming.trim() || null : null;
-      const prev = (c as any)[column] ?? null;
+      const prev = (c as unknown as Record<string, unknown>)[column] ?? null;
       if ((prev ?? null) === next) continue;
       data[column] = next;
       audit.push({
@@ -624,37 +665,19 @@ export class ContainerWorkflowService {
         containerId: c.id,
         containerIndex: c.containerIndex,
         fieldName: correction ? `${label} (post-dispatch correction: ${dto.reason!.trim()})` : label,
-        previousValue: prev,
+        previousValue: prev as string | null,
         newValue: next,
         changedById: user.sub,
       });
     }
-    if (!audit.length) throw new BadRequestException('No container details were changed');
-    await tx.contractContainer.update({
-      where: { id: c.id },
-      data: { ...data, detailsUpdatedAt: new Date(), detailsUpdatedById: user.sub },
-    });
-    await tx.contractAuditLog.createMany({ data: audit });
-  }
-
-  private async startSampling(tx: Tx, row: { container: LoadedContainer; allocations: LoadedAllocation[] }) {
-    const c = row.container;
-    const productIds = [...new Set(this.lines(c, row.allocations).map((l) => l.productId))];
-    for (const productId of productIds) {
-      const alloc = row.allocations.find((a) => a.productId === productId && COUNTED_ALLOCATION_STATUSES.includes(a.status));
-      await tx.sampleRecord.create({
-        data: {
-          contractId: c.contractId,
-          containerId: c.id,
-          productId,
-          allocationId: alloc?.id,
-          productionRunId: alloc?.productionRunId || null,
-          processedLotId: alloc?.processedLotId || null,
-          status: SamplingStatus.READY_FOR_SAMPLING,
-        },
-      });
+    if (dto.loadingDate) data.loadingDate = new Date(dto.loadingDate);
+    else if (audit.length && !c.loadingDate) data.loadingDate = new Date();
+    if (!audit.length && !data.loadingDate) {
+      if (allowUnchanged) return;
+      throw new BadRequestException('No container details were changed');
     }
-    await tx.contractContainer.update({ where: { id: c.id }, data: { samplingStartedAt: new Date() } });
+    await tx.contractContainer.update({ where: { id: c.id }, data: { ...data, detailsUpdatedAt: new Date(), detailsUpdatedById: user.sub } });
+    if (audit.length) await tx.contractAuditLog.createMany({ data: audit });
   }
 
   private async updateCurrentSamples(tx: Tx, samples: LoadedSample[], data: Prisma.SampleRecordUncheckedUpdateManyInput) {
@@ -663,7 +686,7 @@ export class ContainerWorkflowService {
     await tx.sampleRecord.updateMany({ where: { id: { in: ids } }, data });
   }
 
-  /** PASSED → Result Received (approval is a separate step). FAILED → existing rejection workflow. */
+  /** Passed → Sampling Passed. Failed → "Sampling Failed – Action Pending" (stock moves on confirmation, §6.4). */
   private async recordSampleResult(
     tx: Tx,
     sample: LoadedSample,
@@ -674,16 +697,16 @@ export class ContainerWorkflowService {
     await tx.sampleRecord.update({
       where: { id: sample.id },
       data: {
-        status: passed ? SamplingStatus.RESULT_RECEIVED : SamplingStatus.FAILED,
+        status: passed ? SamplingStatus.PASSED : SamplingStatus.RESULT_FAILED,
         result: passed ? 'PASSED' : 'FAILED',
         resultDate: r.resultDate,
         reportReference: r.reportReference,
         testingAgency: r.testingAgency,
         remarks: r.remarks,
         updatedById: userId,
+        ...(passed ? { approvedAt: r.resultDate, approvedById: userId } : {}),
       },
     });
-    if (!passed) await this.applySampleFailure(tx, sample, userId, r.remarks);
   }
 
   /**
@@ -694,14 +717,19 @@ export class ContainerWorkflowService {
   async applySampleFailure(tx: Tx, sample: LoadedSample, userId: string, remarks?: string | null) {
     const allocs = await tx.containerAllocation.findMany({
       where: { containerId: sample.containerId, productId: sample.productId, status: 'ACTIVE' },
-      include: { processedLot: { select: { id: true, plantId: true, reservedKg: true } }, productionRun: { select: { plantId: true } } },
+      include: { processedLot: { select: { id: true, plantId: true, reservedKg: true, lotNumber: true } }, productionRun: { select: { plantId: true, productionNumber: true } } },
     });
     if (!allocs.length) return;
     const byPlant = new Map<string, number>();
+    const srcByPlant = new Map<string, string[]>();
     for (const a of allocs) {
       const plant = a.processedLot?.plantId || a.productionRun?.plantId;
       if (!plant) continue;
       byPlant.set(plant, (byPlant.get(plant) || 0) + a.quantityKg);
+      srcByPlant.set(plant, [
+        ...(srcByPlant.get(plant) || []),
+        `${a.productionRun?.productionNumber || 'run'} / lot ${a.processedLot?.lotNumber || '—'} (${a.quantityKg} KG)`,
+      ]);
     }
     const year = new Date().getFullYear();
     for (const [plantId, qty] of byPlant) {
@@ -721,6 +749,7 @@ export class ContainerWorkflowService {
           sampleRecordId: sample.id,
           failureDate: new Date(),
           failureRemarks: remarks || null,
+          sourceLots: (srcByPlant.get(plantId) || []).join('; ') || null,
           status: RejectedStockStatus.AVAILABLE_FOR_SORTEX,
         },
       });
@@ -802,6 +831,7 @@ export class ContainerWorkflowService {
         containerStatus: ContainerStatus.DISPATCHED_FROM_FACTORY,
         dispatchStatus: 'DISPATCHED',
         dispatchedAt,
+        loadingDate: c.loadingDate || dispatchedAt,
         dispatchedById: user.sub,
         dispatchRemarks: dto.remarks?.trim() || null,
       },
@@ -811,7 +841,7 @@ export class ContainerWorkflowService {
       c,
       ContainerStatus.DISPATCHED_FROM_FACTORY,
       user.sub,
-      [ACTION_LABELS[WorkflowAction.MARK_DISPATCHED], dto.remarks?.trim()].filter(Boolean).join(' — '),
+      [ACTION_LABELS[WorkflowAction.CONFIRM_DISPATCH], dto.remarks?.trim()].filter(Boolean).join(' — '),
     );
   }
 
@@ -848,40 +878,34 @@ export class ContainerWorkflowService {
     const sample = await this.prisma.sampleRecord.findUnique({ where: { id } });
     if (!sample) throw new NotFoundException('Sample not found');
     if (sample.status === SamplingStatus.FAILED) {
-      throw new BadRequestException('This sample is closed as failed. Start a new sampling cycle from Container Status.');
+      throw new BadRequestException('This sample is closed (rejection handled). A new sampling cycle starts when the container is fulfilled again.');
     }
     const [row] = await this.load(this.prisma, { id: sample.containerId });
     if (!row) throw new NotFoundException('Container not found');
     const state = this.stateOf(row);
-    if (!state.samplingRequired) {
-      throw new BadRequestException('Sampling is not required for this container destination');
-    }
+    if (!state.samplingRequired) throw new BadRequestException('Sampling is not required for this container destination');
     const now = new Date();
     const result = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${sample.containerId}))`;
       const step = dto.step;
+      const pendingLike = [SamplingStatus.READY_FOR_SAMPLING, SamplingStatus.NOT_READY];
+      const sentLike = [SamplingStatus.SAMPLE_COLLECTED, SamplingStatus.TESTING_IN_PROGRESS];
       if (step === 'SENT') {
+        if (!pendingLike.includes(sample.status as any)) throw new BadRequestException('Only a pending sample can be marked as sent');
         await tx.sampleRecord.update({
           where: { id },
           data: {
             status: SamplingStatus.SAMPLE_COLLECTED,
-            collectionDate: dto.samplingDate ? new Date(dto.samplingDate) : now,
+            collectionDate: now,
             samplingType: dto.samplingType?.trim() || null,
             sampleReference: dto.sampleReference?.trim() || null,
             remarks: dto.remarks?.trim() || null,
             updatedById: user.sub,
           },
         });
-      } else if (step === 'AWAITING_RESULT') {
-        if (sample.status !== SamplingStatus.SAMPLE_COLLECTED) throw new BadRequestException('Mark the sample as sent first');
-        await tx.sampleRecord.update({
-          where: { id },
-          data: { status: SamplingStatus.TESTING_IN_PROGRESS, testingAgency: dto.testingAgency?.trim() || undefined, updatedById: user.sub },
-        });
       } else if (step === 'RESULT') {
-        if (![SamplingStatus.SAMPLE_COLLECTED, SamplingStatus.TESTING_IN_PROGRESS].includes(sample.status as any)) {
-          throw new BadRequestException('A result can only be recorded after the sample has been sent');
-        }
-        if (!dto.result) throw new BadRequestException('Result (PASSED or FAILED) is required');
+        if (!sentLike.includes(sample.status as any)) throw new BadRequestException('Mark the sample as sent before updating the result');
+        if (!dto.result) throw new BadRequestException('Select Sampling Passed or Sampling Failed');
         await this.recordSampleResult(tx, sample, {
           result: dto.result,
           resultDate: dto.resultDate ? new Date(dto.resultDate) : now,
@@ -889,16 +913,13 @@ export class ContainerWorkflowService {
           testingAgency: dto.testingAgency?.trim() || undefined,
           remarks: dto.remarks?.trim() || null,
         }, user.sub);
-      } else if (step === 'APPROVE') {
-        if (![UserRole.SUPER_ADMIN, UserRole.OFFICE_ADMIN, UserRole.PRODUCTION_TEAM].includes(user.role as any)) {
-          throw new ForbiddenException('Only Admin or Production can approve sampling');
-        }
-        if (sample.status !== SamplingStatus.RESULT_RECEIVED) {
-          throw new BadRequestException('Only a received passing result can be approved');
-        }
+      } else if (step === 'MOVE_REJECTED') {
+        if (sample.status !== SamplingStatus.RESULT_FAILED) throw new BadRequestException('Only a failed result can be moved to Rejected Sampling Inventory');
+        if (!dto.remarks?.trim()) throw new BadRequestException('Sampling rejection remarks are required');
+        await this.applySampleFailure(tx, sample, user.sub, dto.remarks.trim());
         await tx.sampleRecord.update({
           where: { id },
-          data: { status: SamplingStatus.PASSED, approvedAt: now, approvedById: user.sub, updatedById: user.sub },
+          data: { status: SamplingStatus.FAILED, rejectedAt: now, rejectedById: user.sub, remarks: dto.remarks.trim(), updatedById: user.sub },
         });
       } else {
         throw new BadRequestException('Unknown sampling step');
@@ -911,24 +932,26 @@ export class ContainerWorkflowService {
 
   // ── Dashboard (PDF §16, §17, §19) ─────────────────────────────────────
 
-  async getDashboard(user: JwtPayload) {
+  /** Load every active container the user may see, as workflow views. */
+  private async activeViews(user: JwtPayload) {
     const rows = await this.load(this.prisma, {
       containerStatus: { not: ContainerStatus.CANCELLED },
       contract: { status: { notIn: ['CANCELLED', 'DRAFT'] }, ...this.scopeWhere(user) },
     });
-    const containerIds = rows.map((r) => r.container.id);
-    const history = containerIds.length
+    const ids = rows.map((r) => r.container.id);
+    const history = ids.length
       ? await this.prisma.containerStatusHistory.findMany({
-          where: { containerId: { in: containerIds } },
+          where: { containerId: { in: ids } },
           select: { containerId: true, toStatus: true, createdAt: true },
           orderBy: { createdAt: 'asc' },
         })
       : [];
-    const names = new Map<string, string>();
-    const views = rows.map((r) =>
-      this.buildView(r, user.role, names, history.filter((h) => h.containerId === r.container.id)),
-    );
-    const item = (v: (typeof views)[number]) => ({
+    const plants = await this.plantNames();
+    return rows.map((r) => this.buildView(r, user.role, new Map(), history.filter((h) => h.containerId === r.container.id), plants));
+  }
+
+  private summary(v: Awaited<ReturnType<ContainerWorkflowService['activeViews']>>[number]) {
+    return {
       contractId: v.contract.id,
       contractNumber: v.contract.contractNumber,
       containerId: v.containerId,
@@ -937,55 +960,90 @@ export class ContainerWorkflowService {
       buyer: v.contract.buyer,
       product: v.contract.product,
       destination: v.contract.destinationCountry,
+      productionUnit: v.productionUnit,
       stage: v.stage,
       stageLabel: v.stageLabel,
       fulfilledKg: v.fulfilment.fulfilledKg,
       requiredKg: v.fulfilment.requiredKg,
       samplingStatus: v.sampling.status,
       ...v.aging,
-    });
-    const dispatched = (v: (typeof views)[number]) => v.dispatch.status === 'DISPATCHED';
+    };
+  }
+
+  /**
+   * Container Status Overview (PDF 29.11.26 §9): every container is counted exactly once,
+   * by its current stage. "Ready to Ship" is a summary of the five active stages.
+   */
+  async getDashboard(user: JwtPayload) {
+    const views = await this.activeViews(user);
     const bucket = (pred: (v: (typeof views)[number]) => boolean) => {
-      const list = views.filter(pred).map(item);
+      const list = views.filter(pred).map((v) => this.summary(v));
       return { count: list.length, containers: list };
     };
-    const notOnHold = (v: (typeof views)[number]) => v.stage !== ContainerStatus.ON_HOLD;
-
+    const st = (...stages: string[]) => (v: (typeof views)[number]) => stages.includes(v.stage);
     const containers = {
-      notFulfilled: bucket((v) => !dispatched(v) && notOnHold(v) && v.fulfilment.status === FulfilmentStatus.NOT_FULFILLED),
-      partiallyFulfilled: bucket((v) => !dispatched(v) && v.fulfilment.status === FulfilmentStatus.PARTIALLY_FULFILLED),
-      fulfilledPendingDispatch: bucket((v) => !dispatched(v) && v.fulfilment.status === FulfilmentStatus.FULFILLED),
-      readyForDispatch: bucket((v) => v.stage === ContainerStatus.READY_FOR_DISPATCH),
-      dispatched: bucket(dispatched),
-      onHold: bucket((v) => v.stage === ContainerStatus.ON_HOLD),
+      pendingFulfilment: bucket((v) => v.fulfilment.status === FulfilmentStatus.NOT_FULFILLED && v.stage !== ContainerStatus.ON_HOLD && v.dispatch.status !== 'DISPATCHED'),
+      partiallyFulfilled: bucket(st(ContainerStatus.PARTIALLY_FULFILLED)),
+      samplingPending: bucket(st(ContainerStatus.READY_FOR_SAMPLING)),
+      sentForSampling: bucket(st(ContainerStatus.SAMPLE_SENT)),
+      samplingFailed: bucket(st(ContainerStatus.SAMPLING_FAILED)),
+      awaitingContainer: bucket(st(ContainerStatus.AWAITING_CONTAINER)),
+      containerLoading: bucket(st(ContainerStatus.CONTAINER_LOADING)),
+      dispatched: bucket(st(ContainerStatus.DISPATCHED_FROM_FACTORY)),
+      reachedPort: bucket(st(ContainerStatus.REACHED_PORT)),
+      shipped: bucket(st(ContainerStatus.SHIPPED, ContainerStatus.COMPLETED)),
+      onHold: bucket(st(ContainerStatus.ON_HOLD)),
+      readyToShip: bucket(st(...READY_TO_SHIP_STAGES)),
       total: views.length,
     };
-
-    // Sampling KPIs: EU / Russia containers only, not yet dispatched (PDF §17.1–17.3)
-    const sampled = views.filter((v) => v.sampling.required && !dispatched(v));
-    const sBucket = (statuses: string[]) => {
-      const list = sampled.filter((v) => statuses.includes(v.sampling.status)).map(item);
-      return { count: list.length, containers: list };
-    };
+    const eu = views.filter((v) => v.sampling.required && v.dispatch.status !== 'DISPATCHED' && v.fulfilment.status === FulfilmentStatus.FULFILLED);
     const sampling = {
-      applicableContainers: sampled.length,
-      notRequiredContainers: views.filter((v) => !v.sampling.required && !dispatched(v)).length,
-      pending: sBucket([ContainerSamplingStatus.NOT_STARTED, ContainerSamplingStatus.PENDING]),
-      sent: sBucket([ContainerSamplingStatus.SAMPLE_SENT]),
-      awaitingResult: sBucket([ContainerSamplingStatus.AWAITING_RESULT]),
-      resultReceived: sBucket([ContainerSamplingStatus.RESULT_RECEIVED]),
-      approved: sBucket([ContainerSamplingStatus.APPROVED]),
-      rejectedOnHold: sBucket([ContainerSamplingStatus.REJECTED]),
+      applicableContainers: eu.length,
+      notRequiredContainers: views.filter((v) => !v.sampling.required && v.dispatch.status !== 'DISPATCHED').length,
+      pending: { count: eu.filter((v) => v.sampling.status === 'PENDING' || v.sampling.status === 'NOT_STARTED').length, containers: eu.filter((v) => v.sampling.status === 'PENDING' || v.sampling.status === 'NOT_STARTED').map((v) => this.summary(v)) },
+      sent: { count: eu.filter((v) => v.sampling.status === 'SENT').length, containers: eu.filter((v) => v.sampling.status === 'SENT').map((v) => this.summary(v)) },
+      passed: { count: eu.filter((v) => v.sampling.status === 'PASSED').length, containers: eu.filter((v) => v.sampling.status === 'PASSED').map((v) => this.summary(v)) },
+      failed: { count: eu.filter((v) => v.sampling.status === 'FAILED').length, containers: eu.filter((v) => v.sampling.status === 'FAILED').map((v) => this.summary(v)) },
     };
-
-    // Aging (PDF §19): undispatched containers with material assigned, oldest first
     const aging = views
-      .filter((v) => !dispatched(v) && v.aging.daysSinceFirstAllocation != null)
-      .map(item)
+      .filter((v) => v.dispatch.status !== 'DISPATCHED' && v.aging.daysSinceFirstAllocation != null)
+      .map((v) => this.summary(v))
       .sort((a, b) => (b.daysSinceFirstAllocation ?? 0) - (a.daysSinceFirstAllocation ?? 0))
       .slice(0, 50);
-
     return { containers, sampling, aging, generatedAt: new Date() };
+  }
+
+  /** Ready to Ship list (PDF §5): fully fulfilled, not yet dispatched, with filters and search. */
+  async listReadyToShip(
+    user: JwtPayload,
+    f: {
+      q?: string; contractNumber?: string; party?: string; product?: string; plantId?: string; destination?: string;
+      eu?: string; samplingStatus?: string; stage?: string; fulfilledFrom?: string; fulfilledTo?: string;
+    },
+  ) {
+    const has = (hay: string | null | undefined, needle?: string) => !needle || (hay || '').toLowerCase().includes(needle.toLowerCase());
+    const rows = (await this.activeViews(user)).filter((v) => READY_TO_SHIP_STAGES.includes(v.stage));
+    const out = rows.filter((v) => {
+      const q = f.q?.trim();
+      if (q && ![v.contract.contractNumber, v.contract.buyer, v.details.containerNo, `container ${v.containerIndex}`, `c${v.containerIndex}`, v.contract.product].some((x) => has(x, q))) return false;
+      if (!has(v.contract.contractNumber, f.contractNumber)) return false;
+      if (!has(v.contract.buyer, f.party)) return false;
+      if (!has(v.contract.product, f.product)) return false;
+      if (f.plantId && !v.productionUnitIds.includes(f.plantId)) return false;
+      if (!has(v.contract.destinationCountry, f.destination)) return false;
+      if (f.eu && (v.contract.euClassification || '').toUpperCase() !== f.eu.toUpperCase()) return false;
+      if (f.samplingStatus && v.sampling.status !== f.samplingStatus) return false;
+      if (f.stage && v.stage !== f.stage) return false;
+      const fd = v.fulfilment.fullFulfilmentDate ? new Date(v.fulfilment.fullFulfilmentDate).getTime() : null;
+      if (f.fulfilledFrom && (fd == null || fd < new Date(f.fulfilledFrom).getTime())) return false;
+      if (f.fulfilledTo && (fd == null || fd > new Date(f.fulfilledTo).getTime() + 86400000 - 1)) return false;
+      return true;
+    });
+    out.sort((a, b) => new Date(b.fulfilment.fullFulfilmentDate || 0).getTime() - new Date(a.fulfilment.fullFulfilmentDate || 0).getTime());
+    return out.map((v) => ({
+      ...v,
+      pendingDetails: v.details.status === 'PENDING' ? v.details.missing : [],
+    }));
   }
 
   /** Remaining (unfulfilled) KG per container line — used to prevent over-fulfilment. */

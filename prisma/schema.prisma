@@ -33,6 +33,10 @@ model User {
   isActive     Boolean  @default(true)
   /// Per-user permission to soft-delete production runs (PDF 22.11.26 §4). SUPER_ADMIN always may.
   canDeleteProduction Boolean @default(false)
+  department          String?
+  /// InventoryLocation id this user works at (informational; shown in Accounts)
+  productionUnitId    String?
+  lastLoginAt         DateTime?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
@@ -445,6 +449,8 @@ model ContractContainer {
   dispatchedAt            DateTime?
   dispatchedById          String?
   dispatchRemarks         String?
+  /// Physical container loading started / loading date (PDF 29.11.26 §7.2)
+  loadingDate             DateTime?
   createdAt            DateTime  @default(now())
   updatedAt            DateTime  @updatedAt
 
@@ -1099,6 +1105,8 @@ model SampleRecord {
   sampleReference String?
   approvedAt      DateTime?
   approvedById    String?
+  rejectedAt      DateTime?
+  rejectedById    String?
   updatedById     String?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
@@ -1117,6 +1125,8 @@ model SampleRecord {
 
 model SampleRejectedLot {
   id                String   @id @default(cuid())
+  /// Source production lots / runs the rejected quantity came from (traceability)
+  sourceLots        String?
   lotNumber         String   @unique
   productId         String
   quantityKg        Float

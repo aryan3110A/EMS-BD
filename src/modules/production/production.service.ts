@@ -74,8 +74,22 @@ export class ProductionService {
       }));
   }
 
+  /** Natural Sesame family: NSS / NSS2 (Type 2), optionally -CLEANED / -SORTEXED. */
+  private static nssFamily(p?: { code: string; name: string } | null) {
+    if (!p) return null;
+    const m = /^(NSS2?)(?:-(CLEANED|SORTEXED))?$/.exec(p.code);
+    if (m) return { base: m[1] as 'NSS' | 'NSS2', form: (m[2] as 'CLEANED' | 'SORTEXED' | undefined) ?? 'RAW' };
+    if (/natural\s+sesame/i.test(p.name)) {
+      return {
+        base: (/type\s*2/i.test(p.name) ? 'NSS2' : 'NSS') as 'NSS' | 'NSS2',
+        form: /cleaned/i.test(p.name) ? 'CLEANED' : /sortexed/i.test(p.name) ? 'SORTEXED' : 'RAW',
+      };
+    }
+    return null;
+  }
+
   private static isNaturalSesame(p?: { code: string; name: string } | null) {
-    return !!p && (p.code === 'NSS' || /natural\s+sesame/i.test(p.name));
+    return !!ProductionService.nssFamily(p);
   }
 
   private static isHulledSesame(p?: { code: string; name: string } | null) {
@@ -83,32 +97,54 @@ export class ProductionService {
   }
 
   /**
-   * Where a run's good output goes (ERP Changes 22.11.26 §2):
-   *  - Natural Sesame + Hulling+Sortex → Hulled Sesame, FINAL processed stock
-   *  - Natural Sesame + Cleaning or Sortex only → stays Natural Sesame, Raw / Awaiting Factory Processing
-   *  - Hulled Sesame + Sortex → Hulled Sesame FINAL;  + Cleaning only → Hulled Sesame, Awaiting (Sortex still required)
-   *  - every other product: unchanged, FINAL processed stock
-   * There is never a "Natural Sesame Seeds (Processed)" finished product.
+   * Where a run's good output goes (change request 29.11.26 §11):
+   *  - Natural Sesame (Type 1 or 2) + Cleaning only            → Natural Sesame Seeds – Cleaned   (processed)
+   *  - Natural Sesame + Sortex (with or without cleaning)      → Natural Sesame Seeds – Sortexed  (processed)
+   *  - Natural Sesame + Hulling + Sortex                       → Hulled Sesame Seeds              (processed)
+   *  - Purchased Hulled Sesame + Cleaning only                 → stays awaiting Sortex (raw/awaiting) — unchanged
+   *  - every other product / process: unchanged, processed stock
+   * Natural Sesame is never auto-converted to Hulled Sesame without Hulling + Sortex.
    */
   private async classifyOutput(run: { productId: string; processType: string }) {
     const input = await this.prisma.product.findUnique({ where: { id: run.productId } });
     const hullingSortex = run.processType === ProcessType.HULLING_SORTEX || run.processType === ProcessType.FULL_PROCESS;
-    if (ProductionService.isNaturalSesame(input)) {
-      if (!hullingSortex) {
-        return { productId: run.productId, category: StockCategory.RAW_MATERIAL, note: 'Natural Sesame awaiting Hulling + Sortex' };
+    const fam = ProductionService.nssFamily(input);
+    if (fam) {
+      if (hullingSortex) {
+        const hss = await this.prisma.product.findFirst({
+          where: { OR: [{ code: 'HSS' }, { name: { equals: 'Hulled Sesame Seeds', mode: 'insensitive' } }], isActive: true },
+        });
+        if (!hss) throw new BadRequestException('Active product "Hulled Sesame Seeds" (code HSS) is required to finalise Hulling + Sortex output');
+        return { productId: hss.id, productName: hss.name, category: StockCategory.PROCESSED_AVAILABLE, note: null as string | null };
       }
-      const hss = await this.prisma.product.findFirst({
-        where: { OR: [{ code: 'HSS' }, { name: { equals: 'Hulled Sesame Seeds', mode: 'insensitive' } }], isActive: true },
-      });
-      if (!hss) {
-        throw new BadRequestException('Active product "Hulled Sesame Seeds" (code HSS) is required to finalise Hulling + Sortex output');
-      }
-      return { productId: hss.id, category: StockCategory.PROCESSED_AVAILABLE, note: 'Natural Sesame → Hulled Sesame (Hulling + Sortex)' };
+      const sortexed = run.processType === ProcessType.SORTEX || fam.form === 'SORTEXED';
+      const code = `${fam.base}-${sortexed ? 'SORTEXED' : 'CLEANED'}`;
+      const out = await this.prisma.product.findFirst({ where: { code, isActive: true } });
+      if (!out) throw new BadRequestException(`Product ${code} is missing from the product master`);
+      return { productId: out.id, productName: out.name, category: StockCategory.PROCESSED_AVAILABLE, note: null as string | null };
     }
     if (ProductionService.isHulledSesame(input) && run.processType === ProcessType.CLEANING) {
-      return { productId: run.productId, category: StockCategory.RAW_MATERIAL, note: 'Hulled Sesame awaiting Sortex' };
+      return { productId: run.productId, productName: input!.name, category: StockCategory.RAW_MATERIAL, note: 'Hulled Sesame awaiting Sortex' };
     }
-    return { productId: run.productId, category: StockCategory.PROCESSED_AVAILABLE, note: null as string | null };
+    return { productId: run.productId, productName: input?.name ?? '', category: StockCategory.PROCESSED_AVAILABLE, note: null as string | null };
+  }
+
+  /** Serialise allocations on one container and re-check its remaining quantity (PDF 29.11.26 §16). */
+  private async lockAndAssertRemaining(
+    tx: Prisma.TransactionClient,
+    containerId: string,
+    productId: string,
+    containerProductId: string | undefined | null,
+    qtyKg: number,
+  ) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${containerId}))`;
+    const rem = await this.workflow.remainingFor(tx, containerId);
+    if (rem.dispatched) throw new BadRequestException('Container is already dispatched');
+    const line = containerProductId ? rem.lines.find((l) => l.id === containerProductId) : rem.lines.find((l) => l.productId === productId);
+    if (!line || line.productId !== productId) throw new BadRequestException('Container has no requirement for this product');
+    if (qtyKg > line.remainingKg + 0.001) {
+      throw new BadRequestException(`Over-fulfilment: only ${line.remainingKg} KG is still required for this container (another user may have just allocated)`);
+    }
   }
 
   private async tx<T>(fn: (client: Prisma.TransactionClient) => Promise<T>): Promise<T> {
@@ -376,12 +412,14 @@ export class ProductionService {
       },
       include: {
         buyer: { select: { id: true, name: true, code: true } },
+        destinationPort: { include: { country: true } },
         containers: {
           include: {
             product: { select: { id: true, code: true, name: true } },
             products: { include: { product: { select: { id: true, code: true, name: true } } } },
             packagingType: { select: { id: true, name: true } },
             packagingSize: { select: { id: true, label: true } },
+            destinationPort: { include: { country: true } },
           },
           orderBy: { containerIndex: 'asc' },
         },
@@ -450,6 +488,10 @@ export class ProductionService {
               packagingType: ct.packagingType?.name || null,
               packagingSize: ct.packagingSize?.label || null,
               packingDescription: ct.packingDescription || null,
+              packingSizeValue: ct.packingSizeValue ?? null,
+              packingSizeUnit: ct.packingSizeUnit || null,
+              productRemarks: ct.productRemarks || null,
+              destinationCountry: ct.destinationPort?.country?.name || null,
               productLines: lines,
               pendingKg,
               pendingMt: pendingKg / 1000,
@@ -498,7 +540,8 @@ export class ProductionService {
           contractDate: c.contractDate,
           buyer: c.buyer,
           euClassification: c.euClassification,
-          destinationCountry: c.destinationCountry,
+          destinationCountry: c.destinationCountry || c.destinationPort?.country?.name || null,
+          contractRemarks: c.remarks || null,
           status: c.status,
           dueDate,
           urgency,
@@ -564,6 +607,83 @@ export class ProductionService {
     return run;
   }
 
+  /**
+   * Run + production summary (change request 29.11.26 §12): Stage 1, Stage 2 and the final
+   * consolidated figures. Stage 1 output consumed by Stage 2 is not counted twice.
+   */
+  async getRunDetail(id: string) {
+    const run = await this.getRun(id);
+    let out: { productName: string; category: string } | null = null;
+    try {
+      out = await this.classifyOutput(run);
+    } catch {
+      out = null;
+    }
+    const cleaningOnly = run.processType === ProcessType.CLEANING;
+    const fam = ProductionService.nssFamily(run.product);
+    const stage1Performed = !!run.cleaningFinalizedAt;
+    const stage1Out = cleaningOnly ? run.netOutputKg || 0 : run.hullingInputKg || 0;
+    const stage1Product = fam ? run.product.name.replace(/\s*–\s*(Cleaned|Sortexed)$/i, '') + ' – Cleaned' : run.product.name;
+    const stage2Performed = !cleaningOnly && !!run.hullingFinalizedAt;
+    const round = (n: number) => Math.round(n * 1000) / 1000;
+    const processLabel = run.processType === ProcessType.SORTEX ? 'Sortex' : run.processType === ProcessType.CLEANING ? 'Cleaning' : 'Hulling + Sortex';
+    const net = run.netOutputKg || 0;
+    const finalKg = cleaningOnly ? (stage1Performed ? net : 0) : stage2Performed ? net : 0;
+    const lots = await this.prisma.processedOutputLot.aggregate({ where: { productionRunId: id, status: 'AVAILABLE' }, _sum: { availableKg: true } });
+    const outputIsFinal = out?.category === StockCategory.PROCESSED_AVAILABLE;
+    const summary = {
+      stage1: {
+        performed: stage1Performed,
+        inputProduct: run.product.name,
+        inputKg: run.totalInputKg,
+        processType: 'Cleaning',
+        outputProduct: stage1Product,
+        outputKg: stage1Performed ? stage1Out : 0,
+        lossKg: stage1Performed ? round(run.totalInputKg - stage1Out) : 0,
+        byProductsKg: run.cleaningWastageKg || 0,
+      },
+      stage2: {
+        performed: stage2Performed,
+        inputProduct: stage1Product,
+        inputKg: stage2Performed ? run.hullingInputKg : 0,
+        processType: cleaningOnly ? 'Not Performed' : processLabel,
+        outputProduct: out?.productName ?? run.product.name,
+        outputKg: stage2Performed ? net : 0,
+        lossKg: stage2Performed ? round((run.hullingInputKg || 0) - net) : 0,
+        byProductsKg: run.hullingWastageKg || 0,
+      },
+      final: {
+        rawConsumedKg: run.totalInputKg,
+        finalProduct: out?.productName ?? run.product.name,
+        finalKg,
+        totalLossKg: finalKg > 0 ? round(run.totalInputKg - finalKg) : 0,
+        byProductsKg: round((run.cleaningWastageKg || 0) + (run.hullingWastageKg || 0)),
+        availableForFulfilmentKg: !outputIsFinal ? 0 : run.finalisedAt ? lots._sum.availableKg || 0 : finalKg,
+        outputStockCategory: out?.category ?? null,
+      },
+    };
+    return { ...run, outputProductName: out?.productName ?? null, summary };
+  }
+
+  /** "+ Add New Product" on the Inward screen (PDF 29.11.26 §10.1). Duplicate-safe. */
+  async createProductFromInward(dto: { name: string; code?: string }, user: JwtPayload) {
+    const name = (dto.name || '').trim().replace(/\s+/g, ' ');
+    if (name.length < 2) throw new BadRequestException('Product name is required');
+    const norm = (v: string) => v.toLowerCase().replace(/[^a-z0-9]+/g, '');
+    const all = await this.prisma.product.findMany({ select: { id: true, code: true, name: true, isActive: true } });
+    const dupe = all.find((p) => norm(p.name) === norm(name) || (dto.code && norm(p.code) === norm(dto.code)));
+    if (dupe) throw new BadRequestException(`Product already exists: ${dupe.code} — ${dupe.name}${dupe.isActive ? '' : ' (inactive)'}`);
+    let code = (dto.code?.trim() || name.split(/\s+/).map((w) => w[0]).join('')).toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 12) || 'PRD';
+    const codes = new Set(all.map((p) => p.code));
+    for (let i = 2; codes.has(code); i++) code = `${code.replace(/\d+$/, '')}${i}`;
+    const product = await this.prisma.product.create({
+      data: { code, name, category: 'Seeds & Spices', allowsSortex: true, allowsFullProcess: false },
+    });
+    await this.prisma.productVariant.create({ data: { productId: product.id, code: 'NORMAL', name: 'Normal', processingType: 'Normal' } });
+    await this.audit.log({ module: 'MASTERS', recordType: 'Product', recordNumber: code, action: 'CREATED_FROM_INWARD', changedById: user.sub, newValue: name });
+    return product;
+  }
+
   async getSettings() {
     const [threshold, defaultProduct] = await Promise.all([
       this.prisma.appSetting.findUnique({ where: { key: WASTAGE_ALERT_THRESHOLD_KEY } }),
@@ -592,8 +712,7 @@ export class ProductionService {
 
     // Section 5.3 & 20.E: Hulling + Sortex must only be available for Natural Sesame Seeds.
     if (isHullingSortex) {
-      const isNaturalSesame = product.code === 'NSS' || /natural\s+sesame/i.test(product.name);
-      if (!isNaturalSesame) {
+      if (!ProductionService.isNaturalSesame(product)) {
         throw new BadRequestException(
           'Hulling + Sortex process is only permitted for Natural Sesame Seeds.',
         );
@@ -1589,6 +1708,7 @@ export class ProductionService {
             );
           }
 
+          await this.lockAndAssertRemaining(tx, alloc.containerId, outputProductId, alloc.containerProductId, alloc.quantityKg);
           await tx.containerAllocation.create({
             data: {
               productionRunId: runId,
@@ -1664,7 +1784,7 @@ export class ProductionService {
       }),
     });
 
-    const finalised = await this.getRun(runId);
+    const finalised = await this.getRunDetail(runId);
     return { ...finalised, fulfilledContainers: this.fulfilledSummary(syncResults) };
   }
 
@@ -1713,6 +1833,7 @@ export class ProductionService {
       }
       let synced: SyncResult | null = null;
       await this.tx(async (tx) => {
+        await this.lockAndAssertRemaining(tx, dto.containerId, dto.productId, dto.containerProductId, qtyKg);
         await this.applyLotAllocation(tx, {
           lot,
           contractId: dto.contractId,
@@ -1772,10 +1893,11 @@ export class ProductionService {
         allocatedById: args.userId,
       },
     });
-    await tx.processedOutputLot.update({
-      where: { id: args.lot.id },
+    const upd = await tx.processedOutputLot.updateMany({
+      where: { id: args.lot.id, availableKg: { gte: args.qtyKg - 0.001 } },
       data: { availableKg: { decrement: args.qtyKg }, reservedKg: { increment: args.qtyKg } },
     });
+    if (upd.count !== 1) throw new BadRequestException('This stock was just allocated by another user. Refresh and try again.');
     await this.ledger.postTxn(tx, {
       txnType: LedgerTxnType.CONTAINER_ALLOCATION,
       productId: args.productId,
@@ -1853,8 +1975,15 @@ export class ProductionService {
           contractId: c.id,
           contractNumber: c.contractNumber,
           buyer: c.buyer,
-          country: c.buyer?.country || c.destinationCountry,
+          country: ct.destinationCountry || c.destinationCountry,
+          destinationCountry: ct.destinationCountry || c.destinationCountry,
           euClassification: c.euClassification,
+          contractRemarks: c.contractRemarks,
+          packingSizeValue: ct.packingSizeValue,
+          packingSizeUnit: ct.packingSizeUnit,
+          productRemarks: ct.productRemarks,
+          requiredKg: lines.reduce((x: number, l: any) => x + l.requiredKg, 0),
+          pendingKg: lines.reduce((x: number, l: any) => x + l.pendingKg, 0),
           containerId: ct.id,
           containerIndex: ct.containerIndex,
           expectedShipmentDate: ct.expectedShipmentDate,
@@ -1864,7 +1993,7 @@ export class ProductionService {
           productLines: lines.map((l: any) => ({
             id: l.id,
             productId: l.productId,
-            productName: l.productName,
+            productName: l.product?.name || null,
             requiredKg: l.requiredKg,
             fulfilledKg: l.fulfilledKg,
             pendingKg: l.pendingKg,
@@ -1915,6 +2044,7 @@ export class ProductionService {
     let synced: SyncResult | null = null;
 
     await this.tx(async (tx) => {
+      await this.lockAndAssertRemaining(tx, dto.containerId, dto.productId, dto.containerProductId || line.id, qtyKg);
       for (const lot of lots) {
         if (remaining <= 0.001) break;
         const take = Math.min(lot.availableKg, remaining);
@@ -2256,6 +2386,10 @@ export class ProductionService {
     const rawKg = sum([StockCategory.RAW_MATERIAL]);
     const wipKg = sum([StockCategory.WIP_CLEANING, StockCategory.WIP_HULLING]);
     const allocatedKg = sum([StockCategory.PROCESSED_RESERVED]);
+    const dispatched = await this.prisma.inventoryLedgerEntry.aggregate({
+      where: { productId, txnType: LedgerTxnType.CONTAINER_DISPATCH },
+      _sum: { quantityOutKg: true },
+    });
     const unassignedKg = Math.round((lots._sum.availableKg || 0) * 1000) / 1000;
     const finalProcessedKg = Math.round((unassignedKg + allocatedKg) * 1000) / 1000;
     const pendingRows = pending ?? (await this.getPendingContracts());
@@ -2289,6 +2423,7 @@ export class ProductionService {
       finalProcessedKg,
       unassignedKg,
       allocatedKg,
+      dispatchedKg: Math.round((dispatched._sum.quantityOutKg || 0) * 1000) / 1000,
       unassignedLots: lots._count._all,
       eligiblePendingContracts: eligible.length,
       eligiblePendingKg: Math.round(pendingKg * 1000) / 1000,
@@ -2603,9 +2738,6 @@ export class ProductionService {
       return this.workflow.updateSampleRecord(id, { step: 'RESULT', result, ...common }, user);
     }
     if (dto.status === SamplingStatus.SAMPLE_COLLECTED) return this.workflow.updateSampleRecord(id, { step: 'SENT', ...common }, user);
-    if (dto.status === SamplingStatus.TESTING_IN_PROGRESS) {
-      return this.workflow.updateSampleRecord(id, { step: 'AWAITING_RESULT', ...common }, user);
-    }
     throw new BadRequestException('Unsupported sampling update. Use Container Status actions.');
   }
 
