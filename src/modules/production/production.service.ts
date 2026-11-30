@@ -2541,6 +2541,12 @@ export class ProductionService {
       _sum: { quantityKg: true },
     });
     const reservedMap = new Map(reserved.map((r) => [r.productId, r._sum.quantityKg || 0]));
+    const dispatchedAgg = await this.prisma.inventoryLedgerEntry.groupBy({
+      by: ['productId'],
+      where: { txnType: 'CONTAINER_DISPATCH', ...(locationId ? { sourceLocationId: locationId } : {}) },
+      _sum: { quantityOutKg: true },
+    });
+    const dispatchedMap = new Map(dispatchedAgg.map((r) => [r.productId, r._sum.quantityOutKg || 0]));
     const pending = await this.getPendingContracts();
     const pendingCount = (pid: string) =>
       pending.filter((c: any) =>
@@ -2550,6 +2556,7 @@ export class ProductionService {
       .map((r) => ({
         ...r,
         allocatedKg: Math.round((reservedMap.get(r.productId) || 0) * 1000) / 1000,
+        dispatchedKg: Math.round((dispatchedMap.get(r.productId) || 0) * 1000) / 1000,
         finalProcessedKg: Math.round((r.processedKg + (reservedMap.get(r.productId) || 0)) * 1000) / 1000,
         eligiblePendingContracts: pendingCount(r.productId),
         totalKg: Math.round(r.totalKg * 1000) / 1000,

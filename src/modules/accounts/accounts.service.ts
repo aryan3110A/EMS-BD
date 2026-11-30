@@ -25,6 +25,29 @@ export class AccountsService {
     });
   }
 
+  async auditLog() {
+    const rows = await this.prisma.auditLog.findMany({
+      where: { module: 'ACCOUNTS' },
+      orderBy: { createdAt: 'desc' },
+      take: 200,
+      include: { user: { select: { name: true } } },
+    });
+    const ids = [...new Set(rows.map((r) => r.recordId).filter(Boolean))] as string[];
+    const users = await this.prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, email: true } });
+    const byId = new Map(users.map((u) => [u.id, u]));
+    // never expose password material, even if a value ever contained it
+    const clean = (v: string | null) => (v && /hash|password/i.test(v) ? '[redacted]' : v);
+    return rows.map((r) => ({
+      id: r.id,
+      createdAt: r.createdAt,
+      action: r.action,
+      actor: r.user?.name || '—',
+      target: (r.recordId && byId.get(r.recordId)?.name) || r.recordId || '—',
+      previousValue: clean(r.previousValue),
+      newValue: clean(r.newValue),
+    }));
+  }
+
   private checkPassword(pw: string) {
     if (!/[A-Za-z]/.test(pw) || !/\d/.test(pw)) throw new BadRequestException('Password must be at least 10 characters and contain letters and numbers');
   }
