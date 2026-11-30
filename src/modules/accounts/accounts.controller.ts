@@ -16,6 +16,7 @@ export class AccountsController {
   constructor(private accounts: AccountsService) {}
 
   @Get('meta') meta() { return this.accounts.meta(); }
+  @Get('audit') audit() { return this.accounts.auditLog(); }
   @Get() list() { return this.accounts.list(); }
   @Post() create(@Body() dto: CreateAccountDto, @CurrentUser() u: JwtPayload) { return this.accounts.create(dto, u); }
   @Patch(':id') update(@Param('id') id: string, @Body() dto: UpdateAccountDto, @CurrentUser() u: JwtPayload) { return this.accounts.update(id, dto, u); }
