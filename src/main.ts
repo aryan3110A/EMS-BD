@@ -1,4 +1,5 @@
-import { NestFactory } from '@nestjs/core';
+import { HttpAdapterHost, NestFactory } from '@nestjs/core';
+import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
@@ -20,6 +21,7 @@ async function bootstrap() {
   // Close DB connections cleanly when Docker stops the container (SIGTERM).
   app.enableShutdownHooks();
 
+  app.useGlobalFilters(new AllExceptionsFilter(app.get(HttpAdapterHost).httpAdapter));
   app.setGlobalPrefix('api/v1');
   app.enableCors({
     origin: corsOrigin.split(',').map((o) => {

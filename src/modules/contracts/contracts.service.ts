@@ -128,11 +128,36 @@ export class ContractsService {
   };
 
   private canAccessAnyOffice(user: JwtPayload) {
+    // Production / inventory teams work across offices and must see every submitted contract (PDF 29.11.26 §2.1)
     return (
       user.role === UserRole.SUPER_ADMIN ||
       user.role === UserRole.CONTRACT_TEAM ||
-      user.role === UserRole.SUPER_SALES
+      user.role === UserRole.SUPER_SALES ||
+      user.role === UserRole.PRODUCTION_TEAM ||
+      user.role === UserRole.INVENTORY_TEAM
     );
+  }
+
+  /** Sales pricing, payment and internal commercial fields stay hidden from factory roles (PDF §2.2). */
+  private redactForRole<T extends Record<string, any>>(user: JwtPayload, contract: T): T {
+    if (user.role !== UserRole.PRODUCTION_TEAM && user.role !== UserRole.INVENTORY_TEAM) return contract;
+    const money = [
+      'fobPrice', 'freight', 'freightUnit', 'insurance', 'cifPrice', 'exchangeRate', 'fobInrPerKg', 'originalContractPrice',
+      'amendmentPrice', 'amendmentCurrency', 'amendmentReason', 'cifManualOverride', 'paymentType', 'advancePercentage',
+      'advanceAmount', 'balancePercentage', 'balancePaymentMode', 'balancePaymentStage', 'otherPaymentMethod',
+      'paymentDescription', 'commercialRemarks', 'internalRemarks', 'invoiceNumber', 'invoiceAmount', 'receivedAmount',
+      'remainingAmount', 'paymentStatus', 'paymentRemarks', 'totalFreight', 'freightPerMt', 'cnfPrice',
+      'originalCifCnfPrice', 'currentCifCnfPrice',
+    ];
+    const strip = (o: Record<string, any>) => {
+      const c = { ...o };
+      for (const k of money) if (k in c) c[k] = null;
+      return c;
+    };
+    const out: Record<string, any> = strip(contract);
+    if (Array.isArray(out.containers)) out.containers = out.containers.map((ct: Record<string, any>) => ({ ...strip(ct), amendments: [] }));
+    if ('amendments' in out) out.amendments = [];
+    return out as T;
   }
 
   private scopeOffice(user: JwtPayload, officeId?: string): string | undefined {
@@ -509,11 +534,13 @@ export class ContractsService {
         : {}),
     };
 
-    return this.prisma.contract.findMany({
+    const rows = await this.prisma.contract.findMany({
       where,
       include: this.listInclude,
       orderBy: [{ contractDate: 'desc' }, { createdAt: 'desc' }],
+      take: 2000,
     });
+    return rows.map((c) => this.redactForRole(user, c));
   }
 
   private assertContainerQuantities(dto: CreateContractDto) {
@@ -669,14 +696,14 @@ export class ContractsService {
       : [];
     const productMap = new Map(products.map((p) => [p.id, p]));
 
-    return {
+    return this.redactForRole(user, {
       ...contract,
       productionAllocations: allocations.map((a) => ({
         ...a,
         product: productMap.get(a.productId) || null,
       })),
       sampleRecords,
-    };
+    });
   }
 
   async update(id: string, dto: UpdateContractDto, user: JwtPayload) {
@@ -1887,8 +1914,7 @@ export class ContractsService {
     await this.findOne(contractId, user);
     const map: Record<string, string> = {
       [ContainerStatus.ON_HOLD]: WorkflowAction.PUT_ON_HOLD,
-      [ContainerStatus.READY_FOR_DISPATCH]: WorkflowAction.MARK_READY_FOR_DISPATCH,
-      [ContainerStatus.DISPATCHED_FROM_FACTORY]: WorkflowAction.MARK_DISPATCHED,
+      [ContainerStatus.DISPATCHED_FROM_FACTORY]: WorkflowAction.CONFIRM_DISPATCH,
       [ContainerStatus.REACHED_PORT]: WorkflowAction.MARK_REACHED_PORT,
       [ContainerStatus.SHIPPED]: WorkflowAction.MARK_SHIPPED,
     };

@@ -22,6 +22,9 @@ export class ContainerWorkflowActionDto {
 
   // Dispatch / shipping
   @IsOptional() @IsDateString() dispatchDate?: string;
+  @IsOptional() @IsDateString() loadingDate?: string;
+  /** Sampling passed: container already at factory (FILLING) or still awaited (AWAITING) */
+  @IsOptional() @IsIn(['AWAITING', 'FILLING']) containerReady?: string;
   @IsOptional() @IsDateString() shipmentDate?: string;
 
   @IsOptional() @IsString() @MaxLength(1000) remarks?: string;
@@ -30,8 +33,8 @@ export class ContainerWorkflowActionDto {
 }
 
 export class SampleRecordUpdateDto {
-  @IsIn(['SENT', 'AWAITING_RESULT', 'RESULT', 'APPROVE'])
-  step: 'SENT' | 'AWAITING_RESULT' | 'RESULT' | 'APPROVE';
+  @IsIn(['SENT', 'RESULT', 'MOVE_REJECTED'])
+  step: 'SENT' | 'RESULT' | 'MOVE_REJECTED';
 
   @IsOptional() @IsDateString() samplingDate?: string;
   @IsOptional() @IsString() @MaxLength(80) samplingType?: string;

@@ -26,6 +26,7 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials');
     }
 
+    await this.prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } }).catch(() => undefined);
     const payload = { sub: user.id, email: user.email };
     const accessToken = this.jwtService.sign(payload);
 

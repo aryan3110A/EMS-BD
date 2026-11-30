@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { ContainerWorkflowService } from './container-workflow.service';
 import { ContainerWorkflowActionDto, SampleRecordUpdateDto } from './container-workflow.dto';
@@ -18,6 +18,13 @@ const ALL_ROLES = Object.values(UserRole);
 @Controller()
 export class ContainerWorkflowController {
   constructor(private workflow: ContainerWorkflowService) {}
+
+  /** Ready to Ship module (PDF 29.11.26 §5): fully fulfilled, not yet dispatched containers. */
+  @Roles(...ALL_ROLES)
+  @Get('ready-to-ship')
+  readyToShip(@CurrentUser() user: JwtPayload, @Query() q: Record<string, string>) {
+    return this.workflow.listReadyToShip(user, q);
+  }
 
   @Roles(...ALL_ROLES)
   @Get('contracts/containers/dashboard')

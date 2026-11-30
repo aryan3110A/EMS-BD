@@ -1,7 +1,14 @@
 /**
- * Pure container-workflow rules (ERP Changes 22.11.26 §6–§20). No database access here,
- * so every rule is unit-testable. ContainerWorkflowService feeds records in and persists
- * the result.
+ * Pure container-workflow rules (change requests 22.11.26 + 29.11.26). No database access,
+ * so every rule is unit-testable. ContainerWorkflowService feeds records in and persists the result.
+ *
+ * Status master (PDF 29.11.26 §8.4):
+ *  Pending Fulfilment → Partially Fulfilled →
+ *    [sampling required]  Ready to Ship – Sampling Pending → Sent for Sampling →
+ *                         Passed (→ Awaiting Container | Container Loading)  /  Sampling Failed – Action Pending
+ *    [not required]       Ready to Ship – Awaiting Container
+ *  → Container Loading → Dispatched → Reached Port → Shipped
+ * Allocation == packing (no packing status). Container details are mandatory only at dispatch.
  */
 import { ContainerStatus, UserRole } from '../../common/constants/enums';
 import { SamplingStatus, type SamplingDecision } from '../../common/constants/production.constants';
@@ -13,35 +20,27 @@ export const FulfilmentStatus = {
 } as const;
 export type FulfilmentStatus = (typeof FulfilmentStatus)[keyof typeof FulfilmentStatus];
 
+/** Three sampling stages (PDF §6): Pending → Sent → Passed | Failed */
 export const ContainerSamplingStatus = {
   NOT_REQUIRED: 'NOT_REQUIRED',
   NOT_STARTED: 'NOT_STARTED',
   PENDING: 'PENDING',
-  SAMPLE_SENT: 'SAMPLE_SENT',
-  AWAITING_RESULT: 'AWAITING_RESULT',
-  RESULT_RECEIVED: 'RESULT_RECEIVED',
-  APPROVED: 'APPROVED',
-  REJECTED: 'REJECTED',
+  SENT: 'SENT',
+  PASSED: 'PASSED',
+  FAILED: 'FAILED',
 } as const;
 export type ContainerSamplingStatus = (typeof ContainerSamplingStatus)[keyof typeof ContainerSamplingStatus];
 
-export const DispatchState = {
-  NOT_READY: 'NOT_READY',
-  READY: 'READY',
-  DISPATCHED: 'DISPATCHED',
-} as const;
+export const DispatchState = { NOT_READY: 'NOT_READY', READY: 'READY', DISPATCHED: 'DISPATCHED' } as const;
 export type DispatchState = (typeof DispatchState)[keyof typeof DispatchState];
 
 export const WorkflowAction = {
   UPDATE_DETAILS: 'UPDATE_DETAILS',
   CORRECT_DETAILS_AFTER_DISPATCH: 'CORRECT_DETAILS_AFTER_DISPATCH',
-  PROCEED_TO_SAMPLING: 'PROCEED_TO_SAMPLING',
   MARK_SAMPLE_SENT: 'MARK_SAMPLE_SENT',
-  MARK_AWAITING_RESULT: 'MARK_AWAITING_RESULT',
   RECORD_RESULT: 'RECORD_RESULT',
-  APPROVE_SAMPLING: 'APPROVE_SAMPLING',
-  MARK_READY_FOR_DISPATCH: 'MARK_READY_FOR_DISPATCH',
-  MARK_DISPATCHED: 'MARK_DISPATCHED',
+  MOVE_TO_REJECTED: 'MOVE_TO_REJECTED',
+  CONFIRM_DISPATCH: 'CONFIRM_DISPATCH',
   MARK_REACHED_PORT: 'MARK_REACHED_PORT',
   MARK_SHIPPED: 'MARK_SHIPPED',
   PUT_ON_HOLD: 'PUT_ON_HOLD',
@@ -49,14 +48,12 @@ export const WorkflowAction = {
 } as const;
 export type WorkflowAction = (typeof WorkflowAction)[keyof typeof WorkflowAction];
 
-/** Stages that mean "the container has physically left the factory". */
 export const POST_DISPATCH_STAGES: string[] = [
   ContainerStatus.DISPATCHED_FROM_FACTORY,
   ContainerStatus.REACHED_PORT,
   ContainerStatus.SHIPPED,
   ContainerStatus.COMPLETED,
 ];
-/** Stages that existed before fulfilment tracking (kept for compatibility, all mean "not fulfilled"). */
 export const PRE_FULFILMENT_STAGES: string[] = [
   ContainerStatus.DRAFT,
   ContainerStatus.UNDER_PREPARATION,
@@ -66,25 +63,30 @@ export const PRE_FULFILMENT_STAGES: string[] = [
   ContainerStatus.PLANNED,
   ContainerStatus.AWAITING_FULFILMENT,
 ];
+/** Stages shown in the Ready to Ship module (fully fulfilled, not yet dispatched) */
+export const READY_TO_SHIP_STAGES: string[] = [
+  ContainerStatus.READY_FOR_SAMPLING,
+  ContainerStatus.SAMPLE_SENT,
+  ContainerStatus.SAMPLING_FAILED,
+  ContainerStatus.AWAITING_CONTAINER,
+  ContainerStatus.CONTAINER_LOADING,
+];
 
-/** Sample-record statuses that close a sampling cycle as rejected / on hold. */
-const FAILED_SAMPLE_STATUSES: string[] = [SamplingStatus.FAILED];
-const HOLD_SAMPLE_STATUSES: string[] = [SamplingStatus.REPROCESSING_REQUIRED, SamplingStatus.RESAMPLING_REQUIRED];
-const SAMPLE_RANK: Record<string, number> = {
-  [SamplingStatus.NOT_READY]: 1,
-  [SamplingStatus.READY_FOR_SAMPLING]: 1,
-  [SamplingStatus.SAMPLE_COLLECTED]: 2,
-  [SamplingStatus.TESTING_IN_PROGRESS]: 3,
-  [SamplingStatus.RESULT_RECEIVED]: 4,
-  [SamplingStatus.PASSED]: 5,
+/** Legacy sample statuses from earlier releases are mapped onto the 3-stage model. */
+const SAMPLE_BUCKET: Record<string, ContainerSamplingStatus | 'CLOSED'> = {
+  [SamplingStatus.NOT_READY]: ContainerSamplingStatus.PENDING,
+  [SamplingStatus.READY_FOR_SAMPLING]: ContainerSamplingStatus.PENDING,
+  [SamplingStatus.SAMPLE_COLLECTED]: ContainerSamplingStatus.SENT,
+  [SamplingStatus.TESTING_IN_PROGRESS]: ContainerSamplingStatus.SENT,
+  [SamplingStatus.RESULT_RECEIVED]: ContainerSamplingStatus.PASSED,
+  [SamplingStatus.PASSED]: ContainerSamplingStatus.PASSED,
+  [SamplingStatus.RESULT_FAILED]: ContainerSamplingStatus.FAILED,
+  [SamplingStatus.REPROCESSING_REQUIRED]: ContainerSamplingStatus.FAILED,
+  [SamplingStatus.RESAMPLING_REQUIRED]: ContainerSamplingStatus.FAILED,
+  /** FAILED = rejection already handled (history only) */
+  [SamplingStatus.FAILED]: 'CLOSED',
 };
-const RANK_TO_STATUS: Record<number, ContainerSamplingStatus> = {
-  1: ContainerSamplingStatus.PENDING,
-  2: ContainerSamplingStatus.SAMPLE_SENT,
-  3: ContainerSamplingStatus.AWAITING_RESULT,
-  4: ContainerSamplingStatus.RESULT_RECEIVED,
-  5: ContainerSamplingStatus.APPROVED,
-};
+const SAMPLE_RANK: Record<string, number> = { PENDING: 1, SENT: 2, PASSED: 3 };
 
 export const MANDATORY_DETAIL_FIELDS = [
   ['containerNo', 'Container Number'],
@@ -110,25 +112,19 @@ export type WorkflowInput = {
     shippingLineName?: string | null;
     shippingLineSealNo?: string | null;
   };
+  loadingDate?: Date | null;
   sampling: SamplingDecision;
   samples: { status: string }[];
-  readyForDispatchAt: Date | null;
   dispatchedAt: Date | null;
 };
 
 export type WorkflowState = {
-  fulfilment: {
-    status: FulfilmentStatus;
-    requiredKg: number;
-    fulfilledKg: number;
-    remainingKg: number;
-  };
-  details: { status: 'PENDING' | 'COMPLETED'; missing: string[] };
+  fulfilment: { status: FulfilmentStatus; requiredKg: number; fulfilledKg: number; remainingKg: number };
+  details: { status: 'PENDING' | 'COMPLETED'; missing: string[]; anyEntered: boolean };
   samplingRequired: boolean;
   samplingStatus: ContainerSamplingStatus;
+  samplingClear: boolean;
   dispatchStatus: DispatchState;
-  /** False when a recorded "Ready for Dispatch" is no longer valid (e.g. destination changed) */
-  readyStillValid: boolean;
   stage: string;
 };
 
@@ -139,11 +135,10 @@ export function deriveFulfilment(lines: FulfilmentLine[]): WorkflowState['fulfil
   const requiredKg = round3(lines.reduce((s, l) => s + (l.requiredKg || 0), 0));
   const fulfilledKg = round3(lines.reduce((s, l) => s + (l.fulfilledKg || 0), 0));
   const remainingKg = round3(lines.reduce((s, l) => s + Math.max(0, (l.requiredKg || 0) - (l.fulfilledKg || 0)), 0));
-  const anyFulfilled = fulfilledKg > EPS;
   const allFulfilled = lines.length > 0 && requiredKg > EPS && lines.every((l) => l.fulfilledKg >= l.requiredKg - EPS);
   const status = allFulfilled
     ? FulfilmentStatus.FULFILLED
-    : anyFulfilled
+    : fulfilledKg > EPS
       ? FulfilmentStatus.PARTIALLY_FULFILLED
       : FulfilmentStatus.NOT_FULFILLED;
   return { status, requiredKg, fulfilledKg, remainingKg };
@@ -151,156 +146,143 @@ export function deriveFulfilment(lines: FulfilmentLine[]): WorkflowState['fulfil
 
 export function deriveSamplingStatus(required: boolean, samples: { status: string }[]): ContainerSamplingStatus {
   if (!required) return ContainerSamplingStatus.NOT_REQUIRED;
-  // The current cycle = records not closed as FAILED. Failed cycles remain as history.
-  const active = samples.filter((s) => !FAILED_SAMPLE_STATUSES.includes(s.status));
-  if (!active.length) {
-    return samples.length ? ContainerSamplingStatus.REJECTED : ContainerSamplingStatus.NOT_STARTED;
-  }
-  if (active.some((s) => HOLD_SAMPLE_STATUSES.includes(s.status))) return ContainerSamplingStatus.REJECTED;
+  const open = samples
+    .map((s) => SAMPLE_BUCKET[s.status] ?? ContainerSamplingStatus.PENDING)
+    .filter((b): b is ContainerSamplingStatus => b !== 'CLOSED');
+  if (!open.length) return ContainerSamplingStatus.NOT_STARTED;
+  if (open.includes(ContainerSamplingStatus.FAILED)) return ContainerSamplingStatus.FAILED;
   // A container is only as far along as its least advanced product sample.
-  const minRank = Math.min(...active.map((s) => SAMPLE_RANK[s.status] ?? 1));
-  return RANK_TO_STATUS[minRank] ?? ContainerSamplingStatus.PENDING;
+  const minRank = Math.min(...open.map((b) => SAMPLE_RANK[b] ?? 1));
+  return ({ 1: ContainerSamplingStatus.PENDING, 2: ContainerSamplingStatus.SENT, 3: ContainerSamplingStatus.PASSED } as Record<number, ContainerSamplingStatus>)[minRank];
 }
 
 export function deriveState(input: WorkflowInput): WorkflowState {
   const fulfilment = deriveFulfilment(input.lines);
-  const missing = MANDATORY_DETAIL_FIELDS.filter(([key]) => !String(input.details[key] ?? '').trim()).map(([, label]) => label);
-  const detailsComplete = missing.length === 0;
+  const missing = MANDATORY_DETAIL_FIELDS.filter(([key]) => !String(input.details[key] ?? '').trim()).map(([, l]) => l);
+  const anyEntered = missing.length < MANDATORY_DETAIL_FIELDS.length;
   const samplingRequired = input.sampling.required;
   const samplingStatus = deriveSamplingStatus(samplingRequired, input.samples);
+  const samplingClear = !samplingRequired || samplingStatus === ContainerSamplingStatus.PASSED;
   const stored = input.storedStatus || ContainerStatus.DRAFT;
-  const isFulfilled = fulfilment.status === FulfilmentStatus.FULFILLED;
-  const samplingClear = !samplingRequired || samplingStatus === ContainerSamplingStatus.APPROVED;
-  const readyStillValid = !input.readyForDispatchAt || (isFulfilled && detailsComplete && samplingClear);
+  const fulfilled = fulfilment.status === FulfilmentStatus.FULFILLED;
 
   let stage: string;
   if (stored === ContainerStatus.CANCELLED) stage = ContainerStatus.CANCELLED;
   else if (input.dispatchedAt || POST_DISPATCH_STAGES.includes(stored)) {
     stage = POST_DISPATCH_STAGES.includes(stored) ? stored : ContainerStatus.DISPATCHED_FROM_FACTORY;
   } else if (stored === ContainerStatus.ON_HOLD) stage = ContainerStatus.ON_HOLD;
-  else if (fulfilment.status === FulfilmentStatus.NOT_FULFILLED) {
-    if (samplingRequired && samplingStatus === ContainerSamplingStatus.REJECTED) stage = ContainerStatus.SAMPLING_FAILED;
-    else stage = PRE_FULFILMENT_STAGES.includes(stored) ? stored : ContainerStatus.AWAITING_FULFILMENT;
-  } else if (fulfilment.status === FulfilmentStatus.PARTIALLY_FULFILLED) stage = ContainerStatus.PARTIALLY_FULFILLED;
-  else if (!detailsComplete) stage = ContainerStatus.FULFILLED;
-  else if (input.readyForDispatchAt && readyStillValid) stage = ContainerStatus.READY_FOR_DISPATCH;
-  else if (!samplingRequired) stage = ContainerStatus.CONTAINER_DETAILS_COMPLETED;
-  else {
-    const bySampling: Record<string, string> = {
-      [ContainerSamplingStatus.NOT_STARTED]: ContainerStatus.CONTAINER_DETAILS_COMPLETED,
-      [ContainerSamplingStatus.PENDING]: ContainerStatus.READY_FOR_SAMPLING,
-      [ContainerSamplingStatus.SAMPLE_SENT]: ContainerStatus.SAMPLE_SENT,
-      [ContainerSamplingStatus.AWAITING_RESULT]: ContainerStatus.AWAITING_SAMPLING_RESULT,
-      [ContainerSamplingStatus.RESULT_RECEIVED]: ContainerStatus.SAMPLING_RESULT_RECEIVED,
-      [ContainerSamplingStatus.APPROVED]: ContainerStatus.SAMPLING_PASSED,
-      [ContainerSamplingStatus.REJECTED]: ContainerStatus.SAMPLING_FAILED,
-    };
-    stage = bySampling[samplingStatus] ?? ContainerStatus.CONTAINER_DETAILS_COMPLETED;
-  }
+  else if (!fulfilled) {
+    stage =
+      fulfilment.status === FulfilmentStatus.PARTIALLY_FULFILLED
+        ? ContainerStatus.PARTIALLY_FULFILLED
+        : PRE_FULFILMENT_STAGES.includes(stored)
+          ? stored
+          : ContainerStatus.AWAITING_FULFILMENT;
+  } else if (samplingRequired && samplingStatus === ContainerSamplingStatus.FAILED) stage = ContainerStatus.SAMPLING_FAILED;
+  else if (samplingRequired && (samplingStatus === ContainerSamplingStatus.NOT_STARTED || samplingStatus === ContainerSamplingStatus.PENDING)) {
+    stage = ContainerStatus.READY_FOR_SAMPLING;
+  } else if (samplingRequired && samplingStatus === ContainerSamplingStatus.SENT) stage = ContainerStatus.SAMPLE_SENT;
+  else stage = input.loadingDate || anyEntered ? ContainerStatus.CONTAINER_LOADING : ContainerStatus.AWAITING_CONTAINER;
 
   const dispatched = POST_DISPATCH_STAGES.includes(stage);
-  const dispatchStatus: DispatchState = dispatched
-    ? DispatchState.DISPATCHED
-    : stage === ContainerStatus.READY_FOR_DISPATCH
-      ? DispatchState.READY
-      : DispatchState.NOT_READY;
-
   return {
     fulfilment,
-    details: { status: detailsComplete ? 'COMPLETED' : 'PENDING', missing },
+    details: { status: missing.length === 0 ? 'COMPLETED' : 'PENDING', missing, anyEntered },
     samplingRequired,
     samplingStatus,
-    dispatchStatus,
-    readyStillValid,
+    samplingClear,
+    dispatchStatus: dispatched ? DispatchState.DISPATCHED : DispatchState.NOT_READY,
     stage,
   };
 }
 
-const CONTAINER_OPS: string[] = [UserRole.SUPER_ADMIN, UserRole.OFFICE_ADMIN, UserRole.PRODUCTION_TEAM, UserRole.INVENTORY_TEAM];
 const PRODUCTION_OPS: string[] = [UserRole.SUPER_ADMIN, UserRole.OFFICE_ADMIN, UserRole.PRODUCTION_TEAM];
-const SHIPPING_OPS: string[] = [
-  UserRole.SUPER_ADMIN,
-  UserRole.OFFICE_ADMIN,
-  UserRole.PRODUCTION_TEAM,
-  UserRole.CONTRACT_TEAM,
-  UserRole.SUPER_SALES,
-];
+const CONTAINER_OPS: string[] = [...PRODUCTION_OPS, UserRole.INVENTORY_TEAM];
+const SHIPPING_OPS: string[] = [...PRODUCTION_OPS, UserRole.CONTRACT_TEAM, UserRole.SUPER_SALES];
 const ADMINS: string[] = [UserRole.SUPER_ADMIN, UserRole.OFFICE_ADMIN];
 
-/** Only the next actions that are valid for the current stage AND the user's role (PDF §9.3, §14F). */
+/** Only the next actions valid for the current stage AND the user's role (PDF §5.7). */
 export function allowedActions(state: WorkflowState, role: string): WorkflowAction[] {
   const a: WorkflowAction[] = [];
   const { stage } = state;
   const dispatched = state.dispatchStatus === DispatchState.DISPATCHED;
   const fulfilled = state.fulfilment.status === FulfilmentStatus.FULFILLED;
-  const detailsComplete = state.details.status === 'COMPLETED';
-  const s = state.samplingStatus;
 
   if (stage === ContainerStatus.CANCELLED) return a;
   if (stage === ContainerStatus.ON_HOLD) {
     if (ADMINS.includes(role)) a.push(WorkflowAction.RELEASE_HOLD);
     return a;
   }
-
   if (dispatched) {
     if (role === UserRole.SUPER_ADMIN) a.push(WorkflowAction.CORRECT_DETAILS_AFTER_DISPATCH);
     if (SHIPPING_OPS.includes(role)) {
       if (stage === ContainerStatus.DISPATCHED_FROM_FACTORY) a.push(WorkflowAction.MARK_REACHED_PORT);
-      if (stage === ContainerStatus.DISPATCHED_FROM_FACTORY || stage === ContainerStatus.REACHED_PORT) {
-        a.push(WorkflowAction.MARK_SHIPPED);
-      }
+      if (stage === ContainerStatus.DISPATCHED_FROM_FACTORY || stage === ContainerStatus.REACHED_PORT) a.push(WorkflowAction.MARK_SHIPPED);
     }
     return a;
   }
 
-  if (CONTAINER_OPS.includes(role) && state.fulfilment.status !== FulfilmentStatus.NOT_FULFILLED) {
-    a.push(WorkflowAction.UPDATE_DETAILS);
+  if (fulfilled && PRODUCTION_OPS.includes(role)) {
+    if (stage === ContainerStatus.READY_FOR_SAMPLING) a.push(WorkflowAction.MARK_SAMPLE_SENT);
+    if (stage === ContainerStatus.SAMPLE_SENT) a.push(WorkflowAction.RECORD_RESULT);
+    if (stage === ContainerStatus.SAMPLING_FAILED) a.push(WorkflowAction.MOVE_TO_REJECTED);
   }
-
-  if (PRODUCTION_OPS.includes(role) && fulfilled && detailsComplete) {
-    if (state.samplingRequired) {
-      if (s === ContainerSamplingStatus.NOT_STARTED || s === ContainerSamplingStatus.REJECTED) {
-        a.push(WorkflowAction.PROCEED_TO_SAMPLING);
-      }
-      if (s === ContainerSamplingStatus.PENDING) a.push(WorkflowAction.MARK_SAMPLE_SENT);
-      if (s === ContainerSamplingStatus.SAMPLE_SENT) a.push(WorkflowAction.MARK_AWAITING_RESULT);
-      if (s === ContainerSamplingStatus.SAMPLE_SENT || s === ContainerSamplingStatus.AWAITING_RESULT) {
-        a.push(WorkflowAction.RECORD_RESULT);
-      }
-      if (s === ContainerSamplingStatus.RESULT_RECEIVED) a.push(WorkflowAction.APPROVE_SAMPLING);
-    }
-    const samplingClear = !state.samplingRequired || s === ContainerSamplingStatus.APPROVED;
-    if (samplingClear && stage !== ContainerStatus.READY_FOR_DISPATCH) a.push(WorkflowAction.MARK_READY_FOR_DISPATCH);
-    if (stage === ContainerStatus.READY_FOR_DISPATCH) a.push(WorkflowAction.MARK_DISPATCHED);
-  }
-
+  // Details only once material is packed AND sampling (if any) has passed (§7.1)
+  if (fulfilled && state.samplingClear && CONTAINER_OPS.includes(role)) a.push(WorkflowAction.UPDATE_DETAILS);
+  if (fulfilled && state.samplingClear && PRODUCTION_OPS.includes(role)) a.push(WorkflowAction.CONFIRM_DISPATCH);
   if (ADMINS.includes(role)) a.push(WorkflowAction.PUT_ON_HOLD);
   return a;
 }
 
-/** Human labels used by API consumers (UI may override). */
+/** Label shown on the single "next action" button in Ready to Ship (PDF §5.7). */
+export const NEXT_ACTION_LABEL: Record<string, string> = {
+  [ContainerStatus.READY_FOR_SAMPLING]: 'Mark as Sent for Sampling',
+  [ContainerStatus.SAMPLE_SENT]: 'Update Sampling Result',
+  [ContainerStatus.SAMPLING_FAILED]: 'Move to Rejected Sampling Inventory',
+  [ContainerStatus.AWAITING_CONTAINER]: 'Add Container Details',
+  [ContainerStatus.CONTAINER_LOADING]: 'Update Container Details / Confirm Dispatch',
+};
+
+export function nextAction(stage: string, actions: WorkflowAction[]): { action: WorkflowAction | null; label: string | null } {
+  const pick = (a: WorkflowAction) => (actions.includes(a) ? a : null);
+  const action =
+    stage === ContainerStatus.READY_FOR_SAMPLING
+      ? pick(WorkflowAction.MARK_SAMPLE_SENT)
+      : stage === ContainerStatus.SAMPLE_SENT
+        ? pick(WorkflowAction.RECORD_RESULT)
+        : stage === ContainerStatus.SAMPLING_FAILED
+          ? pick(WorkflowAction.MOVE_TO_REJECTED)
+          : stage === ContainerStatus.AWAITING_CONTAINER || stage === ContainerStatus.CONTAINER_LOADING
+            ? pick(WorkflowAction.UPDATE_DETAILS)
+            : null;
+  return { action, label: action ? NEXT_ACTION_LABEL[stage] : null };
+}
+
 export const STAGE_LABELS: Record<string, string> = {
-  [ContainerStatus.DRAFT]: 'Awaiting Fulfillment',
-  [ContainerStatus.UNDER_PREPARATION]: 'Awaiting Fulfillment',
-  [ContainerStatus.PRODUCTION_ASSIGNED]: 'Awaiting Fulfillment',
-  [ContainerStatus.UNDER_PROCESSING]: 'Awaiting Fulfillment',
-  [ContainerStatus.PROCESSING_COMPLETED]: 'Awaiting Fulfillment',
-  [ContainerStatus.PLANNED]: 'Awaiting Fulfillment',
-  [ContainerStatus.AWAITING_FULFILMENT]: 'Awaiting Fulfillment',
+  [ContainerStatus.DRAFT]: 'Pending Fulfilment',
+  [ContainerStatus.UNDER_PREPARATION]: 'Pending Fulfilment',
+  [ContainerStatus.PRODUCTION_ASSIGNED]: 'Pending Fulfilment',
+  [ContainerStatus.UNDER_PROCESSING]: 'Pending Fulfilment',
+  [ContainerStatus.PROCESSING_COMPLETED]: 'Pending Fulfilment',
+  [ContainerStatus.PLANNED]: 'Pending Fulfilment',
+  [ContainerStatus.AWAITING_FULFILMENT]: 'Pending Fulfilment',
   [ContainerStatus.PARTIALLY_FULFILLED]: 'Partially Fulfilled',
-  [ContainerStatus.FULFILLED]: 'Fulfilled — Container Details Pending',
-  [ContainerStatus.CONTAINER_DETAILS_COMPLETED]: 'Container Details Completed',
-  [ContainerStatus.READY_FOR_SAMPLING]: 'Sampling Pending',
-  [ContainerStatus.SAMPLE_SENT]: 'Sample Collected / Sent',
-  [ContainerStatus.AWAITING_SAMPLING_RESULT]: 'Awaiting Sampling Result',
-  [ContainerStatus.SAMPLING_RESULT_RECEIVED]: 'Sampling Result Received',
-  [ContainerStatus.SAMPLING_PASSED]: 'Sampling Approved',
-  [ContainerStatus.SAMPLING_FAILED]: 'Sampling Rejected / On Hold',
-  [ContainerStatus.READY_FOR_DISPATCH]: 'Ready for Dispatch',
+  [ContainerStatus.READY_FOR_SAMPLING]: 'Ready to Ship – Sampling Pending',
+  [ContainerStatus.SAMPLE_SENT]: 'Sent for Sampling',
+  [ContainerStatus.SAMPLING_FAILED]: 'Sampling Failed – Action Pending',
+  [ContainerStatus.AWAITING_CONTAINER]: 'Ready to Ship – Awaiting Container',
+  [ContainerStatus.CONTAINER_LOADING]: 'Container Loading',
   [ContainerStatus.DISPATCHED_FROM_FACTORY]: 'Dispatched',
   [ContainerStatus.REACHED_PORT]: 'Reached Port',
   [ContainerStatus.SHIPPED]: 'Shipped',
-  [ContainerStatus.COMPLETED]: 'Completed',
+  [ContainerStatus.COMPLETED]: 'Shipped',
   [ContainerStatus.ON_HOLD]: 'On Hold',
   [ContainerStatus.CANCELLED]: 'Cancelled',
+  // legacy values (older releases) — resync maps these away; labels kept for history rows
+  [ContainerStatus.FULFILLED]: 'Fulfilled',
+  [ContainerStatus.CONTAINER_DETAILS_COMPLETED]: 'Container Details Completed',
+  [ContainerStatus.SAMPLING_RESULT_RECEIVED]: 'Sampling Result Received',
+  [ContainerStatus.AWAITING_SAMPLING_RESULT]: 'Sent for Sampling',
+  [ContainerStatus.SAMPLING_PASSED]: 'Sampling Passed',
+  [ContainerStatus.READY_FOR_DISPATCH]: 'Ready for Dispatch (legacy)',
 };

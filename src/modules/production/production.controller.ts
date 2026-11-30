@@ -199,7 +199,13 @@ export class ProductionController {
   @Roles(...READ_ROLES)
   @Get('runs/:id')
   getRun(@Param('id') id: string) {
-    return this.production.getRun(id);
+    return this.production.getRunDetail(id);
+  }
+
+  @Roles(...INVENTORY_OPS)
+  @Post('masters/products')
+  createProduct(@Body() body: { name: string; code?: string }, @CurrentUser() user: JwtPayload) {
+    return this.production.createProductFromInward(body, user);
   }
 
   @Roles(...PRODUCTION_OPS)

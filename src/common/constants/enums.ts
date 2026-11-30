@@ -45,6 +45,10 @@ export const ContainerStatus = {
   /** Fulfilled — Container Details Pending */
   FULFILLED: 'FULFILLED',
   CONTAINER_DETAILS_COMPLETED: 'CONTAINER_DETAILS_COMPLETED',
+  /** Ready to Ship – Awaiting Container (fully allocated/packed; sampling passed or not required) */
+  AWAITING_CONTAINER: 'AWAITING_CONTAINER',
+  /** Physical container available; loading / details entry in progress */
+  CONTAINER_LOADING: 'CONTAINER_LOADING',
   /** Sampling Pending (EU / Russia only) */
   READY_FOR_SAMPLING: 'READY_FOR_SAMPLING',
   SAMPLE_SENT: 'SAMPLE_SENT',
