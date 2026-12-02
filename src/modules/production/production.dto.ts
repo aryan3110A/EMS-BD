@@ -72,6 +72,21 @@ export class CreateInwardDto {
   remarks?: string;
 }
 
+export class UpdateInwardDto {
+  @IsOptional() @IsString() supplierId?: string;
+  @IsOptional() @IsDateString() inwardDate?: string;
+  @IsOptional() @IsString() truckNumber?: string;
+  @IsOptional() @IsString() productId?: string;
+  @IsOptional() @IsNumber() @Min(0) numberOfBags?: number;
+  @IsOptional() @IsNumber() @Min(0.001) weight?: number;
+  @IsOptional() @IsString() unit?: string;
+  @IsOptional() @IsNumber() price?: number;
+  @IsOptional() @IsString() inwardTypeId?: string;
+  @IsOptional() @IsString() otherTypeDesc?: string;
+  @IsOptional() @IsString() locationId?: string;
+  @IsOptional() @IsString() remarks?: string;
+}
+
 export class InwardQueryDto {
   @IsOptional()
   @IsString()

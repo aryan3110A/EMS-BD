@@ -1,0 +1,37 @@
+const API = process.env.API_URL || 'http://127.0.0.1:3011/api/v1'; const PW = process.env.UAT_PASSWORD;
+const call = async (p, o = {}) => { const r = await fetch(API + p, { method: o.method, headers: { 'Content-Type': 'application/json', ...(o.t ? { Authorization: 'Bearer ' + o.t } : {}) }, body: o.body && JSON.stringify(o.body) }); return { ok: r.ok, s: r.status, b: await r.json().catch(() => ({})) }; };
+const login = async (e) => (await call('/auth/login', { method: 'POST', body: { email: e, password: PW } })).b.accessToken;
+let n = 0, f = 0; const ok = (id, c, d = '') => { c ? n++ : f++; console.log(`  ${c ? 'PASS' : 'FAIL'}  ${id} ${d}`); };
+const inv = await login('inventory@ems.com'), prod = await login('production@ems.com'), admin = await login('admin@ems.com');
+const sup = (await call('/production/masters/suppliers', { t: inv })).b[0], types = (await call('/production/masters/inward-types', { t: inv })).b;
+const loc = (await call('/production/masters/locations', { t: inv })).b; const prods = (await call('/masters/products', { t: inv })).b;
+const bal = async (pid, lid) => ((await call(`/production/inventory/balances?productId=${pid}&locationId=${lid}&stockCategory=RAW_MATERIAL`, { t: inv })).b[0]?.quantityKg) ?? 0;
+const p1 = prods[0], p2 = prods[1];
+const base = { supplierId: sup.id, inwardDate: '2026-12-01', truckNumber: 'GJ01TEST', productId: p1.id, weight: 1000, unit: 'KG', inwardTypeId: types[0].id, locationId: loc[0].id, numberOfBags: 10 };
+const b0 = await bal(p1.id, loc[0].id);
+const c = await call('/production/inwards', { t: inv, method: 'POST', body: base }); ok('create', c.ok);
+const id = c.b.id;
+let r = await call(`/production/inwards/${id}`, { t: inv, method: 'PATCH', body: { inwardDate: '2026-11-28' } });
+ok('edit date only', r.ok && String(r.b.inwardDate).startsWith('2026-11-28'));
+ok('stock unchanged by date edit', Math.abs((await bal(p1.id, loc[0].id)) - (b0 + 1000)) < 0.01);
+r = await call(`/production/inwards/${id}`, { t: inv, method: 'PATCH', body: { weight: 1400, truckNumber: 'GJ01FIX', remarks: 'corrected' } });
+ok('edit weight/truck', r.ok && r.b.weightKg === 1400);
+ok('stock corrected by +400', Math.abs((await bal(p1.id, loc[0].id)) - (b0 + 1400)) < 0.01);
+r = await call(`/production/inwards/${id}`, { t: inv, method: 'PATCH', body: { productId: p2.id } });
+ok('change product', r.ok);
+ok('old product stock reversed', Math.abs((await bal(p1.id, loc[0].id)) - b0) < 0.01);
+r = await call(`/production/inwards/${id}`, { t: inv, method: 'PATCH', body: { weight: 0 } }); ok('zero weight rejected', !r.ok);
+r = await call(`/production/inwards/${id}`, { t: inv, method: 'PATCH', body: { inwardDate: '2030-01-01' } }); ok('future date rejected', !r.ok);
+r = await call(`/production/inwards/${id}`, { t: prod, method: 'PATCH', body: { remarks: 'x' } }); ok('production role cannot edit', r.s === 403);
+r = await call(`/production/inwards/${id}`, { t: admin, method: 'PATCH', body: { remarks: 'by admin' } }); ok('admin can edit', r.ok);
+const aud = await call('/production/audit', { t: admin });
+ok('audit recorded', JSON.stringify(aud.b).includes('UPDATED'));
+// used-in-production lock
+const all = (await call('/production/inwards', { t: inv })).b;
+const runs = (await call('/production/runs', { t: inv })).b;
+const usedId = (await (async () => { for (const rr of runs.slice(0, 20)) { const d = (await call('/production/runs/' + rr.id, { t: inv })).b; const i = (d.inputs || []).find((x) => x.inwardId); if (i) return i.inwardId; } })());
+if (usedId) {
+  r = await call(`/production/inwards/${usedId}`, { t: inv, method: 'PATCH', body: { weight: 1 } }); ok('used lot: quantity locked', !r.ok, r.b.message?.slice(0, 50));
+  r = await call(`/production/inwards/${usedId}`, { t: inv, method: 'PATCH', body: { inwardDate: '2026-11-27' } }); ok('used lot: date still editable', r.ok);
+} else console.log('  (no used inward found)');
+console.log(`${n}/${n + f} passed`); process.exit(f ? 1 : 0);
