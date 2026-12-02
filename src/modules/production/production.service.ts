@@ -42,6 +42,7 @@ import {
   FulfilmentAllocateDto,
   HullingResultDto,
   InwardQueryDto,
+  UpdateInwardDto,
   MergeWastageDto,
   SampleResultDto,
   StartProductionDto,
@@ -342,6 +343,105 @@ export class ProductionService {
     });
 
     return created;
+  }
+
+  /**
+   * Edit an inward entry (wrong date, truck, quantity, ...). Stock is corrected through the ledger
+   * (reverse old + post new). Product / quantity / location are locked once production has used the lot.
+   */
+  async updateInward(id: string, dto: UpdateInwardDto, user: JwtPayload) {
+    const cur = await this.prisma.rawMaterialInward.findUnique({ where: { id }, include: { inputs: { select: { id: true } } } });
+    if (!cur) throw new NotFoundException('Inward entry not found');
+
+    const dbUser = await this.prisma.user.findUnique({ where: { id: user.sub } });
+    if (/nedra/i.test(dbUser?.email || '')) {
+      const nedra = await this.prisma.inventoryLocation.findFirst({ where: { code: 'NEDRA', isActive: true } });
+      if (nedra && (cur.locationId !== nedra.id || (dto.locationId && dto.locationId !== nedra.id))) {
+        throw new ForbiddenException('Nedra accounts can only edit inward entries at their own location.');
+      }
+    }
+
+    const next = {
+      supplierId: dto.supplierId ?? cur.supplierId,
+      inwardDate: dto.inwardDate ? new Date(dto.inwardDate) : cur.inwardDate,
+      truckNumber: dto.truckNumber !== undefined ? dto.truckNumber.trim() : cur.truckNumber,
+      productId: dto.productId ?? cur.productId,
+      numberOfBags: dto.numberOfBags ?? cur.numberOfBags,
+      weightKg: dto.weight !== undefined ? toKg(dto.weight, dto.unit || cur.inputUnit || 'KG') : cur.weightKg,
+      inputUnit: dto.unit ? dto.unit.toUpperCase() : cur.inputUnit,
+      price: dto.price !== undefined ? dto.price : cur.price,
+      inwardTypeId: dto.inwardTypeId ?? cur.inwardTypeId,
+      otherTypeDesc: dto.otherTypeDesc !== undefined ? dto.otherTypeDesc.trim() || null : cur.otherTypeDesc,
+      locationId: dto.locationId ?? cur.locationId,
+      remarks: dto.remarks !== undefined ? dto.remarks : cur.remarks,
+    };
+    if (!next.truckNumber) throw new BadRequestException('Truck number is required');
+    if (next.weightKg <= 0) throw new BadRequestException('Weight must be greater than zero');
+    if (next.numberOfBags < 0) throw new BadRequestException('Number of bags cannot be negative');
+    if (next.inwardDate.getTime() > Date.now() + 24 * 3600 * 1000) throw new BadRequestException('Inward date cannot be in the future');
+
+    const type = await this.prisma.inwardType.findUnique({ where: { id: next.inwardTypeId } });
+    if (!type) throw new NotFoundException('Inward type not found');
+    if (type.requiresDesc && !next.otherTypeDesc) throw new BadRequestException('Other inward type description is required');
+
+    const stockChanged =
+      next.productId !== cur.productId || next.locationId !== cur.locationId || Math.abs(next.weightKg - cur.weightKg) > 0.0005;
+    if (stockChanged && cur.inputs.length > 0) {
+      throw new BadRequestException(
+        'This inward has already been used in production, so product, quantity and location cannot be changed. Date, truck, party, price and remarks can still be edited.',
+      );
+    }
+
+    const changes: Record<string, { from: unknown; to: unknown }> = {};
+    for (const k of Object.keys(next) as (keyof typeof next)[]) {
+      const a = (cur as any)[k] instanceof Date ? (cur as any)[k].toISOString().slice(0, 10) : (cur as any)[k];
+      const b = (next as any)[k] instanceof Date ? (next as any)[k].toISOString().slice(0, 10) : (next as any)[k];
+      if (a !== b) changes[k] = { from: a ?? null, to: b ?? null };
+    }
+    if (!Object.keys(changes).length) return this.prisma.rawMaterialInward.findUnique({ where: { id }, include: { supplier: true, product: true, location: true, inwardType: true } });
+
+    const updated = await this.tx(async (tx) => {
+      if (stockChanged) {
+        await this.ledger.postTxn(tx, {
+          txnType: LedgerTxnType.STOCK_ADJUSTMENT,
+          productId: cur.productId,
+          stockCategory: StockCategory.RAW_MATERIAL,
+          sourceLocationId: cur.locationId,
+          quantityOutKg: cur.weightKg,
+          referenceType: 'INWARD',
+          referenceId: cur.id,
+          remarks: `Inward ${cur.inwardNumber} edited — old entry reversed`,
+          createdById: user.sub,
+        });
+        await this.ledger.postTxn(tx, {
+          txnType: LedgerTxnType.STOCK_ADJUSTMENT,
+          productId: next.productId,
+          stockCategory: StockCategory.RAW_MATERIAL,
+          destLocationId: next.locationId,
+          quantityInKg: next.weightKg,
+          referenceType: 'INWARD',
+          referenceId: cur.id,
+          remarks: `Inward ${cur.inwardNumber} edited — corrected entry`,
+          createdById: user.sub,
+        });
+      }
+      return tx.rawMaterialInward.update({
+        where: { id },
+        data: { ...next, updatedById: user.sub },
+        include: { supplier: true, product: true, location: true, inwardType: true },
+      });
+    });
+
+    await this.audit.log({
+      module: 'INWARD',
+      recordType: 'RawMaterialInward',
+      recordNumber: cur.inwardNumber,
+      action: 'UPDATED',
+      changedById: user.sub,
+      oldValue: JSON.stringify(Object.fromEntries(Object.entries(changes).map(([k, v]) => [k, v.from]))),
+      newValue: JSON.stringify(Object.fromEntries(Object.entries(changes).map(([k, v]) => [k, v.to]))),
+    });
+    return updated;
   }
 
   listInwards(query: InwardQueryDto) {

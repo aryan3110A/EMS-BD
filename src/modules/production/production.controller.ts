@@ -21,6 +21,7 @@ import {
   FulfilmentAllocateDto,
   HullingResultDto,
   InwardQueryDto,
+  UpdateInwardDto,
   JobWorkInwardDto,
   JobWorkOutwardDto,
   JobWorkProcessResultDto,
@@ -108,6 +109,12 @@ export class ProductionController {
   @Post('inwards')
   createInward(@Body() dto: CreateInwardDto, @CurrentUser() user: JwtPayload) {
     return this.production.createInward(dto, user);
+  }
+
+  @Roles(UserRole.SUPER_ADMIN, UserRole.OFFICE_ADMIN, UserRole.INVENTORY_TEAM)
+  @Patch('inwards/:id')
+  updateInward(@Param('id') id: string, @Body() dto: UpdateInwardDto, @CurrentUser() user: JwtPayload) {
+    return this.production.updateInward(id, dto, user);
   }
 
   @Roles(...READ_ROLES)
