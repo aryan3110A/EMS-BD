@@ -111,7 +111,7 @@ export class ProductionController {
     return this.production.createInward(dto, user);
   }
 
-  @Roles(UserRole.SUPER_ADMIN, UserRole.OFFICE_ADMIN, UserRole.INVENTORY_TEAM)
+  @Roles(...INVENTORY_OPS)
   @Patch('inwards/:id')
   updateInward(@Param('id') id: string, @Body() dto: UpdateInwardDto, @CurrentUser() user: JwtPayload) {
     return this.production.updateInward(id, dto, user);
