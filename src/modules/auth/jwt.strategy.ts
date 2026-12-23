@@ -41,12 +41,25 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (!user || !user.isActive) {
       throw new UnauthorizedException('User not found or inactive');
     }
+    const home = user.productionUnitId
+      ? await this.prisma.inventoryLocation.findUnique({
+          where: { id: user.productionUnitId },
+          select: { id: true, code: true, name: true },
+        })
+      : null;
     return {
       sub: user.id,
       email: user.email,
       role: user.role,
       officeId: user.officeId ?? undefined,
       name: user.name,
+      homeLocationId: home?.id,
+      homeLocationCode: home?.code,
+      homeLocationName: home?.name,
+      // OWN_LOCATION without a valid home location would lock the user out of everything;
+      // treat it as ALL (an admin must assign the location first).
+      inventoryScope:
+        home && user.inventoryScope === 'OWN_LOCATION' ? 'OWN_LOCATION' : 'ALL',
     };
   }
 }

@@ -6,8 +6,36 @@ export const ProcessType = {
   HULLING_SORTEX: 'HULLING_SORTEX',
   /** @deprecated backward compatibility mapping for historical runs */
   FULL_PROCESS: 'FULL_PROCESS',
+  /** 22.12.26 RF-09 — raw NSS: Cleaning → Sortex → Roasting → RNSS */
+  CLEANING_SORTEX_ROASTING: 'CLEANING_SORTEX_ROASTING',
+  /** raw NSS: Cleaning → Hulling + Sortex → Roasting → RHSS (intermediate HSS never stocked) */
+  CLEANING_HULLING_SORTEX_ROASTING: 'CLEANING_HULLING_SORTEX_ROASTING',
+  /** HSS (or NSS – Cleaned): Sortex → Roasting → RHSS (RNSS) */
+  SORTEX_ROASTING: 'SORTEX_ROASTING',
+  /** NSS – Sortexed or sortexed HSS lot: Roasting → RNSS / RHSS */
+  ROASTING: 'ROASTING',
 } as const;
 export type ProcessType = (typeof ProcessType)[keyof typeof ProcessType];
+
+/** 22.12.26 RF-09: process types that end with a roasting stage (Stage 3). */
+export const ROASTING_PROCESS_TYPES: string[] = [
+  ProcessType.CLEANING_SORTEX_ROASTING,
+  ProcessType.CLEANING_HULLING_SORTEX_ROASTING,
+  ProcessType.SORTEX_ROASTING,
+  ProcessType.ROASTING,
+];
+export const isRoastingProcess = (t?: string | null) =>
+  !!t && ROASTING_PROCESS_TYPES.includes(t);
+/** Input is already cleaned → Stage 1 (cleaning) is not performed. */
+export const skipsCleaningStage = (t?: string | null) =>
+  t === ProcessType.SORTEX_ROASTING || t === ProcessType.ROASTING;
+/** Input is already cleaned and sortexed → Stage 2 is not performed either. */
+export const skipsStage2 = (t?: string | null) => t === ProcessType.ROASTING;
+/** Stage 2 performs hulling (output would be HSS). */
+export const isHullingProcess = (t?: string | null) =>
+  t === ProcessType.HULLING_SORTEX ||
+  t === ProcessType.FULL_PROCESS ||
+  t === ProcessType.CLEANING_HULLING_SORTEX_ROASTING;
 
 export const InputStockCategory = {
   NORMAL_RAW_MATERIAL: 'NORMAL_RAW_MATERIAL',
@@ -38,6 +66,8 @@ export const ProductionSource = {
   JOB_WORK: 'JOB_WORK',
   WASTAGE_REPROCESSING: 'WASTAGE_REPROCESSING',
   SAMPLING_REJECTED_REPROCESSING: 'SAMPLING_REJECTED_REPROCESSING',
+  /** 22.12.26 RF-11: finished (roasted) product received directly by inward */
+  PURCHASED: 'PURCHASED',
 } as const;
 export type ProductionSource = (typeof ProductionSource)[keyof typeof ProductionSource];
 
@@ -49,6 +79,8 @@ export const ProductionRunStatus = {
   HULLING_IN_PROGRESS: 'HULLING_IN_PROGRESS',
   HULLING_RESULT_PENDING: 'HULLING_RESULT_PENDING',
   HULLING_COMPLETED: 'HULLING_COMPLETED',
+  /** 22.12.26 RF-09: Stage 3 */
+  ROASTING_IN_PROGRESS: 'ROASTING_IN_PROGRESS',
   AWAITING_FINALISATION: 'AWAITING_FINALISATION',
   /** @deprecated — fulfilment removed from runs */
   ALLOCATION_PENDING: 'ALLOCATION_PENDING',
@@ -162,6 +194,10 @@ export const LedgerTxnType = {
   AWAITING_PROCESS_RETURN: 'AWAITING_PROCESS_RETURN',
   /** Inventory reclassification correction (audited data fix) */
   RECLASSIFICATION: 'RECLASSIFICATION',
+  /** 22.12.26 RF-09: roasting loss (input − actual roasted output) written off from WIP */
+  ROASTING_LOSS: 'ROASTING_LOSS',
+  /** 22.12.26 RF-07/08: stock sold locally (no contract) */
+  LOCAL_SALE: 'LOCAL_SALE',
 } as const;
 export type LedgerTxnType = (typeof LedgerTxnType)[keyof typeof LedgerTxnType];
 

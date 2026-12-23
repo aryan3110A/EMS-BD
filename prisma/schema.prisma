@@ -25,6 +25,7 @@ model Office {
 
 model User {
   id           String   @id @default(cuid())
+  localSales   LocalSale[] @relation("LocalSaleSoldBy")
   email        String   @unique
   passwordHash String
   name         String
@@ -36,6 +37,8 @@ model User {
   department          String?
   /// InventoryLocation id this user works at (informational; shown in Accounts)
   productionUnitId    String?
+  /// 22.12.26 RF-01/02: ALL = may view every location; OWN_LOCATION = restricted to productionUnitId
+  inventoryScope      String   @default("ALL")
   lastLoginAt         DateTime?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
@@ -58,6 +61,7 @@ model User {
   sampleRecordsUpdated SampleRecord[] @relation("SampleUpdatedBy")
   plantTransfersCreated PlantTransfer[] @relation("TransferCreatedBy")
   plantTransfersReceived PlantTransfer[] @relation("TransferReceivedBy")
+  plantTransfersDispatched PlantTransfer[] @relation("TransferDispatchedBy")
   productionAuditLogs ProductionAuditLog[] @relation("ProductionAuditChangedBy")
   inventoryLedgerEntries InventoryLedgerEntry[] @relation("LedgerCreatedBy")
   jobWorksCreated     JobWork[]            @relation("JobWorkCreatedBy")
@@ -126,6 +130,7 @@ model Buyer {
 
 model Product {
   id                         String   @id @default(cuid())
+  localSales                 LocalSale[]
   code                       String   @unique
   name                       String
   category                   String?
@@ -701,6 +706,7 @@ model Supplier {
 
 model InventoryLocation {
   id        String   @id @default(cuid())
+  localSales LocalSale[]
   code      String   @unique
   name      String
   isActive  Boolean  @default(true)
@@ -758,6 +764,7 @@ model WastageType {
 
 model RawMaterialInward {
   id               String   @id @default(cuid())
+  localSales       LocalSale[]
   inwardNumber     String   @unique
   supplierId       String
   inwardDate       DateTime
@@ -856,6 +863,10 @@ model ProductionRun {
   wastageAlert         Boolean   @default(false)
   cleaningFinalizedAt  DateTime?
   hullingFinalizedAt   DateTime?
+  /// 22.12.26 RF-09 Stage 3 (roasting): input = Stage 2 output, loss = input − roasted output
+  roastingInputKg    Float?
+  roastingLossKg     Float?
+  roastingFinalizedAt DateTime?
   finalisedAt          DateTime?
   remarks              String?
   productionSource     String    @default("IN_HOUSE")
@@ -1011,6 +1022,7 @@ model ProcessedOutputLot {
   jobWork       JobWork?             @relation(fields: [jobWorkId], references: [id])
   parentWastageLot WastageLot?       @relation("ProcessedFromWastage", fields: [parentWastageLotId], references: [id])
   allocations   ContainerAllocation[]
+  localSales    LocalSale[]
   sampleRecords SampleRecord[]
   inputsReuse   ProductionInput[]
   transfers     PlantTransfer[]
@@ -1155,6 +1167,38 @@ model SampleRejectedLot {
   @@index([productId, plantId])
 }
 
+/// 22.12.26 RF-07/08: Local sale from Bhramanwada (or any plant, by the Owner). No contract.
+model LocalSale {
+  id             String   @id @default(cuid())
+  saleNumber     String   @unique
+  productId      String
+  locationId     String
+  stockCategory  String
+  processedLotId String?
+  inwardId       String?
+  lotReference   String
+  quantityKg     Float
+  inputQuantity  Float
+  inputUnit      String   @default("KG")
+  numberOfBags   Int
+  partyName      String
+  remarks        String?
+  soldById       String
+  soldAt         DateTime @default(now())
+  idempotencyKey String?  @unique
+  createdAt      DateTime @default(now())
+
+  product      Product             @relation(fields: [productId], references: [id])
+  location     InventoryLocation   @relation(fields: [locationId], references: [id])
+  processedLot ProcessedOutputLot? @relation(fields: [processedLotId], references: [id])
+  inward       RawMaterialInward?  @relation(fields: [inwardId], references: [id])
+  soldBy       User                @relation("LocalSaleSoldBy", fields: [soldById], references: [id])
+
+  @@index([locationId, soldAt])
+  @@index([productId])
+  @@index([soldAt])
+}
+
 model PlantTransfer {
   id                String    @id @default(cuid())
   transferNumber    String    @unique
@@ -1168,9 +1212,13 @@ model PlantTransfer {
   productionRunId   String?
   quantityKg        Float
   inputUnit         String    @default("KG")
+  /// 22.12.26 RF-05: optional bag count recorded on the transfer
+  numberOfBags      Int?
   remarks           String?
   status            String    @default("DRAFT")
   createdById       String
+  /// 22.12.26 RF-06: who dispatched (may never accept the same transfer)
+  dispatchedById    String?
   dispatchDate      DateTime?
   receivedDate      DateTime?
   receivedById      String?
@@ -1185,6 +1233,7 @@ model PlantTransfer {
   rejectedLot    SampleRejectedLot? @relation(fields: [rejectedLotId], references: [id])
   productionRun  ProductionRun?     @relation(fields: [productionRunId], references: [id])
   createdBy      User               @relation("TransferCreatedBy", fields: [createdById], references: [id])
+  dispatchedBy   User?              @relation("TransferDispatchedBy", fields: [dispatchedById], references: [id])
   receivedBy     User?              @relation("TransferReceivedBy", fields: [receivedById], references: [id])
 
   @@index([status])

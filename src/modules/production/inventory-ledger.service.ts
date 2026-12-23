@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
 } from '@nestjs/common';
+import { randomUUID } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { StockCategory } from '../../common/constants/production.constants';
@@ -13,6 +14,9 @@ export class InventoryLedgerService {
   private async nextTxnNumber(tx: Prisma.TransactionClient): Promise<string> {
     const year = new Date().getFullYear();
     const prefix = `LED-${year}-`;
+    // Serialise ledger numbering within the transaction (released at commit) so concurrent
+    // stock movements never collide on txnNumber.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${prefix}))`;
     const latest = await tx.inventoryLedgerEntry.findFirst({
       where: { txnNumber: { startsWith: prefix } },
       orderBy: { txnNumber: 'desc' },
@@ -25,6 +29,13 @@ export class InventoryLedgerService {
     return `${prefix}${String(next).padStart(5, '0')}`;
   }
 
+  /**
+   * Atomically apply a delta to a balance row (22.12.26 RF-06).
+   * The previous read-then-write could lose concurrent updates. This is a single
+   * conditional UPDATE: Postgres re-checks the WHERE clause against the latest row
+   * after any lock wait, so two concurrent movements can never overdraw stock.
+   * Zero rows updated means insufficient stock and the surrounding transaction rolls back.
+   */
   private async adjustBalance(
     tx: Prisma.TransactionClient,
     productId: string,
@@ -32,31 +43,29 @@ export class InventoryLedgerService {
     stockCategory: string,
     deltaKg: number,
   ): Promise<number> {
-    const existing = await tx.inventoryBalance.findUnique({
-      where: {
-        productId_locationId_stockCategory: { productId, locationId, stockCategory },
-      },
-    });
-    const current = existing?.quantityKg ?? 0;
-    const next = Math.round((current + deltaKg) * 1000) / 1000;
-    if (next < -0.0001) {
+    const delta = Math.round((Number(deltaKg) || 0) * 1000) / 1000;
+    await tx.$executeRaw`
+      INSERT INTO "InventoryBalance" ("id", "productId", "locationId", "stockCategory", "quantityKg", "updatedAt")
+      VALUES (${randomUUID()}, ${productId}, ${locationId}, ${stockCategory}, 0, now())
+      ON CONFLICT ("productId", "locationId", "stockCategory") DO NOTHING`;
+    const rows = await tx.$queryRaw<{ quantityKg: number }[]>`
+      UPDATE "InventoryBalance"
+         SET "quantityKg" = GREATEST(0, ROUND(("quantityKg" + ${delta})::numeric, 3)::float8),
+             "updatedAt" = now()
+       WHERE "productId" = ${productId}
+         AND "locationId" = ${locationId}
+         AND "stockCategory" = ${stockCategory}
+         AND "quantityKg" + ${delta} >= -0.0001
+      RETURNING "quantityKg"`;
+    if (!rows.length) {
+      const current = await tx.inventoryBalance.findUnique({
+        where: { productId_locationId_stockCategory: { productId, locationId, stockCategory } },
+      });
       throw new BadRequestException(
-        `Insufficient stock for ${stockCategory} (available ${current} kg, requested ${Math.abs(deltaKg)} kg).`,
+        `Insufficient stock for ${stockCategory} (available ${current?.quantityKg ?? 0} kg, requested ${Math.abs(delta)} kg).`,
       );
     }
-    const row = await tx.inventoryBalance.upsert({
-      where: {
-        productId_locationId_stockCategory: { productId, locationId, stockCategory },
-      },
-      create: {
-        productId,
-        locationId,
-        stockCategory,
-        quantityKg: Math.max(0, next),
-      },
-      update: { quantityKg: Math.max(0, next) },
-    });
-    return row.quantityKg;
+    return Number(rows[0].quantityKg);
   }
 
   async postTxn(
