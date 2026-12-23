@@ -192,6 +192,8 @@ export const LedgerTxnType = {
   RECLASSIFICATION: 'RECLASSIFICATION',
   /** 22.12.26 RF-09: roasting loss (input − actual roasted output) written off from WIP */
   ROASTING_LOSS: 'ROASTING_LOSS',
+  /** 22.12.26 RF-07/08: stock sold locally (no contract) */
+  LOCAL_SALE: 'LOCAL_SALE',
 } as const;
 export type LedgerTxnType = (typeof LedgerTxnType)[keyof typeof LedgerTxnType];
 

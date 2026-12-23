@@ -1,5 +1,8 @@
 import {
+  IsIn,
   IsInt,
+  IsNotEmpty,
+  MaxLength,
   IsArray,
   IsBoolean,
   IsDateString,
@@ -693,4 +696,56 @@ export class RoastingResultDto {
   @IsOptional()
   @IsString()
   remarks?: string;
+}
+
+/** 22.12.26 RF-07/08: local sale (no contract). */
+export class CreateLocalSaleDto {
+  @IsString()
+  @IsNotEmpty()
+  productId: string;
+
+  @IsString()
+  @IsNotEmpty()
+  locationId: string;
+
+  @IsIn(['RAW_MATERIAL', 'PROCESSED_AVAILABLE'])
+  stockCategory: string;
+
+  /** Processed stock: the ProcessedOutputLot being sold */
+  @IsOptional()
+  @IsString()
+  processedLotId?: string;
+
+  /** Raw stock: the inward (lot reference = inward number) being sold */
+  @IsOptional()
+  @IsString()
+  inwardId?: string;
+
+  @IsNumber()
+  @Min(0.001)
+  quantity: number;
+
+  @IsOptional()
+  @IsIn(['KG', 'MT'])
+  unit?: string;
+
+  @IsInt()
+  @Min(1)
+  numberOfBags: number;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  partyName: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  remarks?: string;
+
+  /** Client-generated key; a retried submit with the same key returns the original sale */
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  idempotencyKey?: string;
 }

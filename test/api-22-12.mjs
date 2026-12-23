@@ -588,6 +588,181 @@ section('conc', async () => {
   }
 });
 
+section('rf07', async () => {
+  console.log('\nRF-07/08 — Local Sales (+ RF-12 roasted products)');
+  const { owner, bhr, nedra, loc } = ctx;
+  const B = loc.BHRAMANWADA;
+  const today = new Date().toISOString().slice(0, 10);
+  const prods = (await call(owner.token, 'GET', '/masters/products')).data;
+  const P = Object.fromEntries(prods.map((p) => [p.code, p]));
+  const bal = async (code, cat, l = B) =>
+    ((await call(owner.token, 'GET', `/production/inventory/balances?stockCategory=${cat}&productId=${P[code].id}&locationId=${l}`)).data[0] || {}).quantityKg || 0;
+  const lotById = async (id) => (await call(owner.token, 'GET', '/production/processed-lots')).data.find((x) => x.id === id);
+  const sell = (token, body) => call(token, 'POST', '/local-sales', body);
+  const key = () => `t-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const RUN = Date.now().toString(36);
+  const partyA = `Local Trader A ${RUN}`;
+
+  // ── Access
+  const nAvail = await call(nedra.token, 'GET', '/local-sales/available');
+  check('Nedra operator: Local Sales available → 403', nAvail.status === 403, nAvail.status);
+  const nList = await call(nedra.token, 'GET', '/local-sales');
+  check('Nedra operator: Local Sales history → 403', nList.status === 403, nList.status);
+  let other = null;
+  try { other = await login('production1@ems.com'); } catch { /* account may not exist locally */ }
+  if (other) {
+    const o = await call(other.token, 'GET', '/local-sales/available');
+    check('user without Bhramanwada home (production1) → 403', o.status === 403, o.status);
+  }
+  const noAuth = await call(null, 'GET', '/local-sales/available');
+  check('no token → 401', noAuth.status === 401, noAuth.status);
+
+  const bAvail = await call(bhr.token, 'GET', '/local-sales/available');
+  check('Bhramanwada operator sees available inventory', bAvail.status === 200, bAvail.status);
+  check('Bhramanwada operator: only Bhramanwada stock offered', bAvail.data.locations.length === 1 && bAvail.data.locations[0].id === B &&
+    [...bAvail.data.raw, ...bAvail.data.processed].every((r) => r.locationId === B), bAvail.data.locations);
+  const oAvail = await call(owner.token, 'GET', '/local-sales/available');
+  check('Owner may sell from every active location', oAvail.status === 200 && oAvail.data.locations.length >= 3, oAvail.data.locations?.length);
+
+  // ── Raw sale fixture: a fresh NSS inward at Bhramanwada (lot reference = inward number)
+  const anyInward = (await call(owner.token, 'GET', '/production/inwards')).data[0];
+  const inw = await call(bhr.token, 'POST', '/production/inwards', {
+    supplierId: anyInward.supplierId, inwardDate: today, truckNumber: 'TEST-LS', productId: P.NSS.id,
+    numberOfBags: 20, weight: 1000, unit: 'KG', inwardTypeId: anyInward.inwardTypeId, locationId: B,
+  });
+  check('fixture inward 1,000 kg NSS at Bhramanwada', inw.status < 300, inw.data?.message);
+  const raw0 = await bal('NSS', 'RAW_MATERIAL');
+  const avail2 = (await call(bhr.token, 'GET', '/local-sales/available')).data;
+  const nssRow = avail2.raw.find((r) => r.productId === P.NSS.id);
+  const inwLot = nssRow?.lots.find((l) => l.inwardId === inw.data.id);
+  check('new inward offered as a raw lot (1,000 kg)', inwLot && Math.abs(inwLot.remainingKg - 1000) < 0.001 && inwLot.lotReference === inw.data.inwardNumber, inwLot);
+
+  const base = { productId: P.NSS.id, locationId: B, stockCategory: 'RAW_MATERIAL', inwardId: inw.data.id, unit: 'KG' };
+  // ── Validation (required fields)
+  const bad = [
+    ['missing party refused', { ...base, quantity: 10, numberOfBags: 1 }],
+    ['blank party refused', { ...base, quantity: 10, numberOfBags: 1, partyName: '   ' }],
+    ['zero bags refused', { ...base, quantity: 10, numberOfBags: 0, partyName: 'X' }],
+    ['missing bags refused', { ...base, quantity: 10, partyName: 'X' }],
+    ['zero quantity refused', { ...base, quantity: 0, numberOfBags: 1, partyName: 'X' }],
+    ['negative quantity refused', { ...base, quantity: -5, numberOfBags: 1, partyName: 'X' }],
+    ['missing lot refused', { ...base, inwardId: undefined, quantity: 10, numberOfBags: 1, partyName: 'X' }],
+    ['wastage / WIP category refused', { ...base, stockCategory: 'WIP_CLEANING', quantity: 10, numberOfBags: 1, partyName: 'X' }],
+    ['lot of another product refused', { ...base, productId: P.HSS.id, quantity: 10, numberOfBags: 1, partyName: 'X' }],
+    ['quantity above the lot refused', { ...base, quantity: 1000.5, numberOfBags: 1, partyName: 'X' }],
+  ];
+  for (const [name, body] of bad) {
+    const r = await sell(bhr.token, body);
+    check(name, r.status === 400, [r.status, r.data?.message]);
+  }
+  check('no stock moved by refused sales', Math.abs((await bal('NSS', 'RAW_MATERIAL')) - raw0) < 0.001);
+
+  // ── Location bypass
+  const toNedra = await sell(bhr.token, { ...base, locationId: loc.NEDRA, quantity: 1, numberOfBags: 1, partyName: 'X' });
+  check('Bhramanwada operator cannot sell Nedra stock → 403', toNedra.status === 403, [toNedra.status, toNedra.data?.message]);
+  const nSell = await sell(nedra.token, { ...base, quantity: 1, numberOfBags: 1, partyName: 'X' });
+  check('Nedra operator cannot create a sale via API → 403', nSell.status === 403, nSell.status);
+
+  // ── Successful raw sale
+  const contracts0 = (await call(owner.token, 'GET', '/contracts')).data.length;
+  const k1 = key();
+  const s1 = await sell(bhr.token, { ...base, quantity: 250, numberOfBags: 5, partyName: partyA, remarks: 'cash', idempotencyKey: k1 });
+  check('raw sale confirmed', s1.status < 300, s1.data?.message);
+  check('transaction id LS-YYYY-NNNNN', /^LS-\d{4}-\d{5}$/.test(s1.data?.saleNumber || ''), s1.data?.saleNumber);
+  check('sold by + date/time auto-filled', s1.data?.soldBy?.email === 'bhramanwada.prod@ems.com' && !!s1.data?.soldAt, s1.data?.soldBy);
+  check('lot reference = inward number', s1.data?.lotReference === inw.data.inwardNumber);
+  check('raw stock deducted 250', Math.abs((await bal('NSS', 'RAW_MATERIAL')) - (raw0 - 250)) < 0.001);
+  // Duplicate submit with the same key → same sale, no second deduction
+  const s1b = await sell(bhr.token, { ...base, quantity: 250, numberOfBags: 5, partyName: partyA, idempotencyKey: k1 });
+  check('repeat submit (same key) returns the same sale', s1b.status < 300 && s1b.data?.id === s1.data?.id && s1b.data?.duplicate === true, s1b.data?.saleNumber);
+  check('repeat submit did not deduct again', Math.abs((await bal('NSS', 'RAW_MATERIAL')) - (raw0 - 250)) < 0.001);
+  // Parallel double-click (same key)
+  const k2 = key();
+  const par = await Promise.all([0, 1, 2].map(() => sell(bhr.token, { ...base, quantity: 100, numberOfBags: 2, partyName: 'Local Trader B', idempotencyKey: k2 })));
+  const ids = new Set(par.filter((r) => r.status < 300).map((r) => r.data.id));
+  check('3 parallel submits with one key → one sale', ids.size === 1 && par.every((r) => r.status < 300), par.map((r) => r.status));
+  check('parallel submits deducted only once (100)', Math.abs((await bal('NSS', 'RAW_MATERIAL')) - (raw0 - 350)) < 0.001);
+  // Ledger row
+  const led = (await call(owner.token, 'GET', `/production/inventory/ledger?productId=${P.NSS.id}&locationId=${B}&take=50`)).data;
+  const row = (Array.isArray(led) ? led : led.rows || []).find((r) => r.referenceId === s1.data.id);
+  check('LOCAL_SALE ledger row at Bhramanwada (out 250)', row && row.txnType === 'LOCAL_SALE' && Math.abs(row.quantityOutKg - 250) < 0.001, row);
+  // No contract created
+  const contracts1 = (await call(owner.token, 'GET', '/contracts')).data.length;
+  check('no contract created for a local sale (contract count unchanged)', Number.isInteger(contracts0) && contracts1 === contracts0, [contracts0, contracts1]);
+  // Owner notified
+  const notes = (await call(owner.token, 'GET', '/notifications')).data;
+  const nRows = Array.isArray(notes) ? notes : notes?.data || notes?.rows || [];
+  check('Owner notified of the sale', nRows.some((n) => n.type === 'LOCAL_SALE' && n.message.includes(s1.data.saleNumber)), nRows.slice(0, 2));
+  const bNotes = (await call(bhr.token, 'GET', '/notifications')).data;
+  const bRows = Array.isArray(bNotes) ? bNotes : bNotes?.data || bNotes?.rows || [];
+  check('operator does not receive the Owner notification', !bRows.some((n) => n.type === 'LOCAL_SALE'));
+
+  // Lot remaining now 650 — over-selling the lot in parallel: two 400 kg sales → exactly one
+  const left = (await call(bhr.token, 'GET', '/local-sales/available')).data.raw.find((r) => r.productId === P.NSS.id)?.lots.find((l) => l.inwardId === inw.data.id);
+  check('lot remaining = 1,000 − 350 = 650', left && Math.abs(left.remainingKg - 650) < 0.001, left);
+  const race = await Promise.all([0, 1].map(() => sell(bhr.token, { ...base, quantity: 400, numberOfBags: 8, partyName: 'Race', idempotencyKey: key() })));
+  check('two parallel 400 kg sales on a 650 kg lot → exactly one succeeds', race.filter((r) => r.status < 300).length === 1 && race.some((r) => r.status === 400), race.map((r) => [r.status, r.data?.message]));
+  check('raw stock = start − 750, never negative', Math.abs((await bal('NSS', 'RAW_MATERIAL')) - (raw0 - 750)) < 0.001);
+
+  // ── Processed / roasted (RF-12) sale: RNSS lot at Bhramanwada (direct roasted inward)
+  const rInw = await call(bhr.token, 'POST', '/production/inwards', {
+    supplierId: anyInward.supplierId, inwardDate: today, truckNumber: 'TEST-LS-R', productId: P.RNSS.id,
+    numberOfBags: 10, weight: 500, unit: 'KG', inwardTypeId: anyInward.inwardTypeId, locationId: B,
+  });
+  check('fixture roasted inward RNSS 500 kg', rInw.status < 300, rInw.data?.message);
+  const rAvail = (await call(bhr.token, 'GET', '/local-sales/available')).data;
+  const rLot = rAvail.processed.find((l) => l.lotReference === `${rInw.data.inwardNumber}-LOT`);
+  check('RNSS lot offered under processed stock', rLot && Math.abs(rLot.availableKg - 500) < 0.001, rLot);
+  check('roasted product never offered as raw', !rAvail.raw.some((r) => ['RNSS', 'RHSS'].includes(r.productCode)));
+  const rnss0 = await bal('RNSS', 'PROCESSED_AVAILABLE');
+  const pBase = { productId: P.RNSS.id, locationId: B, stockCategory: 'PROCESSED_AVAILABLE', processedLotId: rLot.processedLotId, unit: 'KG' };
+  const rawRnss = await sell(bhr.token, { ...pBase, stockCategory: 'RAW_MATERIAL', processedLotId: undefined, inwardId: rInw.data.id, quantity: 1, numberOfBags: 1, partyName: 'X' });
+  check('RNSS as raw stock refused', rawRnss.status === 400, rawRnss.data?.message);
+  const wrongProd = await sell(bhr.token, { ...pBase, productId: P.RHSS.id, quantity: 1, numberOfBags: 1, partyName: 'X' });
+  check('RNSS lot cannot be sold as RHSS (exact product)', wrongProd.status === 400, wrongProd.data?.message);
+  const sMt = await sell(bhr.token, { ...pBase, quantity: 0.2, unit: 'MT', numberOfBags: 4, partyName: 'Roast Buyer', idempotencyKey: key() });
+  check('RNSS sale of 0.2 MT confirmed (= 200 kg)', sMt.status < 300 && Math.abs(sMt.data.quantityKg - 200) < 0.001, sMt.data?.message);
+  check('RNSS lot 500 → 300', Math.abs(((await lotById(rLot.processedLotId))?.availableKg ?? -1) - 300) < 0.001);
+  check('RNSS processed balance −200 (= lot total)', Math.abs((await bal('RNSS', 'PROCESSED_AVAILABLE')) - (rnss0 - 200)) < 0.001);
+  const over = await sell(bhr.token, { ...pBase, quantity: 300.01, numberOfBags: 1, partyName: 'X', idempotencyKey: key() });
+  check('selling more than the lot refused', over.status === 400, over.data?.message);
+  const pRace = await Promise.all([0, 1].map(() => sell(bhr.token, { ...pBase, quantity: 200, numberOfBags: 4, partyName: 'Race P', idempotencyKey: key() })));
+  check('two parallel 200 kg sales on a 300 kg lot → exactly one', pRace.filter((r) => r.status < 300).length === 1, pRace.map((r) => r.status));
+  check('RNSS lot = 100 and balance = start − 400', Math.abs(((await lotById(rLot.processedLotId))?.availableKg ?? -1) - 100) < 0.001 &&
+    Math.abs((await bal('RNSS', 'PROCESSED_AVAILABLE')) - (rnss0 - 400)) < 0.001);
+
+  // ── Owner selling from Nedra
+  const nAvailO = oAvail.data.processed.find((l) => l.locationId === loc.NEDRA) || oAvail.data.raw.find((r) => r.locationId === loc.NEDRA && r.lots.length);
+  if (nAvailO) {
+    const body = nAvailO.processedLotId
+      ? { productId: nAvailO.productId, locationId: loc.NEDRA, stockCategory: 'PROCESSED_AVAILABLE', processedLotId: nAvailO.processedLotId }
+      : { productId: nAvailO.productId, locationId: loc.NEDRA, stockCategory: 'RAW_MATERIAL', inwardId: nAvailO.lots[0].inwardId };
+    const os = await sell(owner.token, { ...body, quantity: 1, unit: 'KG', numberOfBags: 1, partyName: 'Owner Nedra Sale', idempotencyKey: key() });
+    check('Owner can sell from Nedra', os.status < 300, os.data?.message);
+  }
+
+  // ── History + filters
+  const h = await call(bhr.token, 'GET', '/local-sales');
+  check('history lists sales (newest first)', h.status === 200 && h.data.rows.length >= 4 && new Date(h.data.rows[0].soldAt) >= new Date(h.data.rows[h.data.rows.length - 1].soldAt), h.status);
+  const hp = await call(bhr.token, 'GET', `/local-sales?productId=${P.RNSS.id}`);
+  check('filter by product', hp.data.rows.length >= 2 && hp.data.rows.every((r) => r.productId === P.RNSS.id));
+  const hparty = await call(bhr.token, 'GET', `/local-sales?party=${encodeURIComponent(partyA.toLowerCase())}`);
+  check('filter by party (case-insensitive)', hparty.data.rows.length === 1 && hparty.data.rows[0].id === s1.data.id, hparty.data.rows.length);
+  const hs = await call(bhr.token, 'GET', `/local-sales?search=${s1.data.saleNumber}`);
+  check('search by transaction id', hs.data.rows.length === 1 && hs.data.rows[0].id === s1.data.id);
+  const hl = await call(owner.token, 'GET', `/local-sales?locationId=${B}`);
+  check('filter by location', hl.data.rows.every((r) => r.locationId === B) && hl.data.rows.length >= 4);
+  const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+  const hd = await call(owner.token, 'GET', `/local-sales?from=${tomorrow}`);
+  check('filter by date (from tomorrow → none)', hd.data.rows.length === 0, hd.data.rows.length);
+  const hd2 = await call(owner.token, 'GET', `/local-sales?from=${today}&to=${today}`);
+  check('filter by date (today) includes the new sales', hd2.data.rows.some((r) => r.id === s1.data.id));
+  check('history totals = sum of rows', Math.abs(h.data.totalKg - h.data.rows.reduce((s, r) => s + r.quantityKg, 0)) < 0.001);
+  const nedraLedger = (await call(nedra.token, 'GET', `/production/inventory/ledger?productId=${P.NSS.id}&take=200`)).data;
+  const nl = Array.isArray(nedraLedger) ? nedraLedger : nedraLedger.rows || [];
+  check('Bhramanwada local sales not in Nedra logs', !nl.some((r) => r.referenceId === s1.data.id));
+});
+
 (async () => {
   ctx.owner = await login('admin@ems.com');
   ctx.bhr = await login('bhramanwada.prod@ems.com');
