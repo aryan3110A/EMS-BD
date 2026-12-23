@@ -1,4 +1,5 @@
 import {
+  IsInt,
   IsArray,
   IsBoolean,
   IsDateString,
@@ -671,6 +672,12 @@ export class CreateTransferDto {
 
   @IsString()
   unit: string;
+
+  /** 22.12.26 RF-05: optional number of bags */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  numberOfBags?: number;
 
   @IsOptional()
   @IsString()

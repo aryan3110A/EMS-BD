@@ -207,6 +207,114 @@ section('rf03', async () => {
   check('Bhramanwada viewing Nedra tab still cannot edit Nedra data → 403', e.status === 403, e.status);
 });
 
+section('rf05', async () => {
+  console.log('\nRF-05/06 — transfers: receiver-only acceptance, no double dispatch / accept, no negative stock');
+  const { owner, bhr, nedra, loc } = ctx;
+  const today = new Date().toISOString().slice(0, 10);
+  const prods = (await call(owner.token, 'GET', '/production/inventory/by-product')).data;
+  const nssId = prods.find((p) => p.productCode === 'NSS').productId;
+  const raw = async (l) =>
+    ((await call(owner.token, 'GET', `/production/inventory/balances?stockCategory=RAW_MATERIAL&productId=${nssId}&locationId=${l}`)).data[0] || {}).quantityKg || 0;
+  const transit = async (l) =>
+    ((await call(owner.token, 'GET', `/production/inventory/balances?stockCategory=STOCK_IN_TRANSIT&productId=${nssId}&locationId=${l}`)).data[0] || {}).quantityKg || 0;
+
+  const b0 = await raw(loc.BHRAMANWADA);
+  const n0 = await raw(loc.NEDRA);
+  const t0 = await transit(loc.NEDRA);
+
+  const over = await call(bhr.token, 'POST', '/production/transfers', {
+    transferDate: today, sourceLocationId: loc.BHRAMANWADA, destLocationId: loc.NEDRA, stockCategory: 'RAW_MATERIAL', productId: nssId, quantity: b0 + 1000, unit: 'KG',
+  });
+  check('transfer above available stock is refused', over.status === 400, over.data?.message);
+  const same = await call(bhr.token, 'POST', '/production/transfers', {
+    transferDate: today, sourceLocationId: loc.BHRAMANWADA, destLocationId: loc.BHRAMANWADA, stockCategory: 'RAW_MATERIAL', productId: nssId, quantity: 1, unit: 'KG',
+  });
+  check('source = destination is refused', same.status === 400);
+  const resv = await call(bhr.token, 'POST', '/production/transfers', {
+    transferDate: today, sourceLocationId: loc.BHRAMANWADA, destLocationId: loc.NEDRA, stockCategory: 'PROCESSED_RESERVED', productId: nssId, quantity: 1, unit: 'KG',
+  });
+  check('reserved stock cannot be transferred', resv.status === 400);
+
+  const cr = await call(bhr.token, 'POST', '/production/transfers', {
+    transferDate: today, sourceLocationId: loc.BHRAMANWADA, destLocationId: loc.NEDRA, stockCategory: 'RAW_MATERIAL', productId: nssId, quantity: 1000, unit: 'KG', numberOfBags: 20,
+  });
+  check('Bhramanwada creates a 1,000 kg transfer to Nedra with 20 bags', cr.status === 201 && cr.data.numberOfBags === 20, cr.data);
+  const id = cr.data.id;
+  const listN = (await call(nedra.token, 'GET', '/production/transfers')).data;
+  check('Nedra cannot dispatch the Bhramanwada draft (flag)', listN.find((t) => t.id === id)?.canDispatch === false);
+  const nd = await call(nedra.token, 'POST', `/production/transfers/${id}/dispatch`);
+  check('Nedra API bypass: dispatch Bhramanwada transfer → 403', nd.status === 403, nd.status);
+
+  const [d1, d2] = await Promise.all([
+    call(bhr.token, 'POST', `/production/transfers/${id}/dispatch`),
+    call(bhr.token, 'POST', `/production/transfers/${id}/dispatch`),
+  ]);
+  check('double dispatch (parallel): exactly one succeeds', [d1, d2].filter((r) => r.status < 300).length === 1, [d1.status, d2.status]);
+  check('source deducted exactly once', Math.abs((await raw(loc.BHRAMANWADA)) - (b0 - 1000)) < 0.001);
+  check('destination NOT increased before acceptance', Math.abs((await raw(loc.NEDRA)) - n0) < 0.001);
+  check('in transit to Nedra +1,000', Math.abs((await transit(loc.NEDRA)) - (t0 + 1000)) < 0.001);
+  const nInv = (await call(nedra.token, 'GET', '/production/inventory/by-product')).data.find((p) => p.productId === nssId);
+  check('Nedra inventory: raw unchanged, shown as incoming in transit', Math.abs(nInv.rawKg - n0) < 0.001 && nInv.incomingTransitKg >= 1000, nInv);
+  const bInv = (await call(bhr.token, 'GET', `/production/inventory/by-product?locationId=${loc.BHRAMANWADA}`)).data.find((p) => p.productId === nssId);
+  check('Bhramanwada inventory shows it as dispatched in transit', bInv.outgoingTransitKg >= 1000, bInv);
+
+  const bl = (await call(bhr.token, 'GET', '/production/transfers')).data.find((t) => t.id === id);
+  check('sender sees no Accept (canAccept=false)', bl.canAccept === false);
+  const ba = await call(bhr.token, 'POST', `/production/transfers/${id}/receive`);
+  check('sender API bypass: Bhramanwada accepts own transfer → 403', ba.status === 403, ba.status);
+  check('receiver sees Accept (canAccept=true)', (await call(nedra.token, 'GET', '/production/transfers')).data.find((t) => t.id === id)?.canAccept === true);
+
+  const [a1, a2] = await Promise.all([
+    call(nedra.token, 'POST', `/production/transfers/${id}/receive`),
+    call(nedra.token, 'POST', `/production/transfers/${id}/receive`),
+  ]);
+  check('double accept (parallel): exactly one succeeds', [a1, a2].filter((r) => r.status < 300).length === 1, [a1.status, a2.status, a1.data?.message, a2.data?.message]);
+  const a3 = await call(owner.token, 'POST', `/production/transfers/${id}/receive`);
+  check('accepting again later is refused', a3.status === 400, a3.status);
+  check('destination increased exactly once', Math.abs((await raw(loc.NEDRA)) - (n0 + 1000)) < 0.001);
+  check('in transit cleared', Math.abs((await transit(loc.NEDRA)) - t0) < 0.001);
+  const done = (await call(owner.token, 'GET', '/production/transfers')).data.find((t) => t.id === id);
+  check('receiver and time recorded; dispatcher recorded', done.status === 'RECEIVED' && done.receivedBy?.name && done.receivedDate && done.dispatchedBy?.name, {
+    s: done.status, r: done.receivedBy, d: done.dispatchedBy,
+  });
+  const inwards = (await call(nedra.token, 'GET', '/production/inwards')).data;
+  const auto = inwards.find((i) => i.id === done.linkedInwardId);
+  check('auto inward created under "Internal Transfer", marked system generated', auto && auto.supplier?.code === 'INTERNAL-TRANSFER' && auto.systemGenerated && auto.numberOfBags === 20, auto && { s: auto.supplier, g: auto.systemGenerated });
+  const ed = await call(owner.token, 'PATCH', `/production/inwards/${done.linkedInwardId}`, { weight: 1 });
+  check('auto inward cannot be edited (even by Owner)', ed.status === 400, ed.data?.message);
+  const sup = (await call(owner.token, 'GET', '/production/masters/suppliers')).data;
+  check('"Internal Transfer" party hidden from the normal supplier list', !sup.some((x) => x.code === 'INTERNAL-TRANSFER'));
+
+  // Existing transfer created before this release (no dispatcher recorded) — Nedra accepts it.
+  const legacy = (await call(nedra.token, 'GET', '/production/transfers')).data.find((t) => t.transferNumber === 'TRF-2026-00002');
+  if (legacy && legacy.status === 'IN_TRANSIT') {
+    check('legacy TRF-2026-00002: Bhramanwada cannot accept', (await call(bhr.token, 'POST', `/production/transfers/${legacy.id}/receive`)).status === 403);
+    const n1 = await raw(loc.NEDRA);
+    const la = await call(nedra.token, 'POST', `/production/transfers/${legacy.id}/receive`);
+    check('legacy TRF-2026-00002: Nedra accepts, +10,000 kg once', la.status < 300 && Math.abs((await raw(loc.NEDRA)) - (n1 + legacy.quantityKg)) < 0.001, la.data?.message);
+    check('all in-transit to Nedra cleared after legacy acceptance', Math.abs(await transit(loc.NEDRA)) < 0.001);
+  }
+
+  // Concurrent dispatches that together exceed stock: no negative balance.
+  const avail = await raw(loc.NEDRA);
+  const q = Math.floor(avail * 0.6);
+  const mk = () => call(nedra.token, 'POST', '/production/transfers', {
+    transferDate: today, sourceLocationId: loc.NEDRA, destLocationId: loc.BHRAMANWADA, stockCategory: 'RAW_MATERIAL', productId: nssId, quantity: q, unit: 'KG',
+  });
+  const x = await mk();
+  const y = await mk();
+  const [dx, dy] = await Promise.all([
+    call(nedra.token, 'POST', `/production/transfers/${x.data.id}/dispatch`),
+    call(nedra.token, 'POST', `/production/transfers/${y.data.id}/dispatch`),
+  ]);
+  check('two drafts over-drawing stock: only one dispatch succeeds', [dx, dy].filter((r) => r.status < 300).length === 1, [dx.status, dy.status, dx.data?.message, dy.data?.message]);
+  const left = await raw(loc.NEDRA);
+  check('source never negative', left >= 0 && Math.abs(left - (avail - q)) < 0.001, { avail, q, left });
+  const failedDraft = [x, y][[dx, dy].findIndex((r) => r.status >= 300)];
+  const fd = (await call(owner.token, 'GET', '/production/transfers')).data.find((t) => t.id === failedDraft.data.id);
+  check('failed dispatch left its transfer as DRAFT (rolled back)', fd.status === 'DRAFT', fd.status);
+});
+
 section('conc', async () => {
   console.log('\nRF-06 foundation — atomic stock updates under concurrency');
   const { nedra, loc } = ctx;

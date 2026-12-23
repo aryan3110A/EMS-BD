@@ -4,6 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { randomUUID } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
@@ -246,7 +247,8 @@ export class ProductionService {
   }
 
   listSuppliers() {
-    return this.prisma.supplier.findMany({ where: { isActive: true }, orderBy: { name: 'asc' } });
+    // The system "Internal Transfer" party is only used for auto-linked transfer inwards.
+    return this.prisma.supplier.findMany({ where: { isActive: true, code: { not: 'INTERNAL-TRANSFER' } }, orderBy: { name: 'asc' } });
   }
 
   async createSupplier(dto: CreateSupplierDto) {
@@ -347,6 +349,12 @@ export class ProductionService {
     const cur = await this.prisma.rawMaterialInward.findUnique({ where: { id }, include: { inputs: { select: { id: true } } } });
     if (!cur) throw new NotFoundException('Inward entry not found');
 
+    // 22.12.26 RF-06: inwards auto-created by an accepted transfer are system records; their
+    // stock was posted by the transfer, so editing them would corrupt the balance.
+    const linked = await this.prisma.plantTransfer.findFirst({ where: { linkedInwardId: id }, select: { transferNumber: true } });
+    if (linked) {
+      throw new BadRequestException(`This inward was generated automatically by transfer ${linked.transferNumber} and cannot be edited.`);
+    }
     // 22.12.26 RF-02: both the current and the new location must belong to the user.
     this.access.assertCanModify(user, cur.locationId, 'inward entries');
     if (dto.locationId) this.access.assertCanModify(user, dto.locationId, 'inward entries');
@@ -434,9 +442,9 @@ export class ProductionService {
     return updated;
   }
 
-  listInwards(query: InwardQueryDto, user?: JwtPayload) {
+  async listInwards(query: InwardQueryDto, user?: JwtPayload) {
     const locationId = this.access.resolveViewLocation(user, query.locationId);
-    return this.prisma.rawMaterialInward.findMany({
+    const rows = await this.prisma.rawMaterialInward.findMany({
       where: {
         ...(query.supplierId ? { supplierId: query.supplierId } : {}),
         ...(query.productId ? { productId: query.productId } : {}),
@@ -463,6 +471,14 @@ export class ProductionService {
       orderBy: { inwardDate: 'desc' },
       take: 200,
     });
+    const linked = rows.length
+      ? await this.prisma.plantTransfer.findMany({
+          where: { linkedInwardId: { in: rows.map((r) => r.id) } },
+          select: { linkedInwardId: true, transferNumber: true },
+        })
+      : [];
+    const byInward = new Map(linked.map((l) => [l.linkedInwardId, l.transferNumber]));
+    return rows.map((r) => ({ ...r, systemGenerated: byInward.has(r.id), linkedTransferNumber: byInward.get(r.id) ?? null }));
   }
 
   // ── Inventory ────────────────────────────────────────────
@@ -926,13 +942,9 @@ export class ProductionService {
       });
 
       if (dto.rejectedLotId) {
-        await tx.sampleRejectedLot.update({
-          where: { id: dto.rejectedLotId },
-          data: {
-            availableKg: { decrement: qtyKg },
-            reprocessedKg: { increment: qtyKg },
-            status: RejectedStockStatus.UNDER_SORTEX,
-          },
+        await this.takeFromRejectedLot(tx, dto.rejectedLotId, qtyKg, {
+          reprocessedKg: { increment: qtyKg },
+          status: RejectedStockStatus.UNDER_SORTEX,
         });
         await this.ledger.postTxn(tx, {
           txnType: LedgerTxnType.SORTEX_REUSE,
@@ -948,14 +960,15 @@ export class ProductionService {
           createdById: user.sub,
         });
       } else if (dto.wastageLotId) {
-        await tx.wastageLot.update({
-          where: { id: dto.wastageLotId },
+        const w = await tx.wastageLot.updateMany({
+          where: { id: dto.wastageLotId, availableKg: { gte: qtyKg - 0.001 } },
           data: {
             availableKg: { decrement: qtyKg },
             reprocessedKg: { increment: qtyKg },
             status: WastageLotStatus.PARTIALLY_REPROCESSED,
           },
         });
+        if (w.count !== 1) throw new BadRequestException('Not enough stock left in the selected wastage lot. Refresh and try again.');
         await this.ledger.postTxn(tx, {
           txnType: LedgerTxnType.WASTAGE_REPROCESS_ISSUE,
           productId: dto.productId,
@@ -970,10 +983,7 @@ export class ProductionService {
           createdById: user.sub,
         });
       } else if (dto.processedLotId) {
-        await tx.processedOutputLot.update({
-          where: { id: dto.processedLotId },
-          data: { availableKg: { decrement: qtyKg } },
-        });
+        await this.takeFromProcessedLot(tx, dto.processedLotId, qtyKg);
         await this.ledger.postTxn(tx, {
           txnType: LedgerTxnType.PRODUCTION_ISSUE,
           productId: dto.productId,
@@ -3007,6 +3017,7 @@ export class ProductionService {
         destLocation: true,
         product: true,
         createdBy: { select: { id: true, name: true } },
+        dispatchedBy: { select: { id: true, name: true } },
         receivedBy: { select: { id: true, name: true } },
       },
       orderBy: { createdAt: 'desc' },
@@ -3020,53 +3031,104 @@ export class ProductionService {
     }));
   }
 
+  /** 22.12.26 RF-06: conditional lot decrement — never below zero, safe under concurrency. */
+  private async takeFromProcessedLot(tx: Prisma.TransactionClient, lotId: string, qtyKg: number) {
+    const r = await tx.processedOutputLot.updateMany({
+      where: { id: lotId, availableKg: { gte: qtyKg - 0.001 } },
+      data: { availableKg: { decrement: qtyKg } },
+    });
+    if (r.count !== 1) throw new BadRequestException('Not enough stock left in the selected lot (it may have just been used). Refresh and try again.');
+  }
+
+  private async takeFromRejectedLot(tx: Prisma.TransactionClient, lotId: string, qtyKg: number, data: Prisma.SampleRejectedLotUpdateManyMutationInput) {
+    const r = await tx.sampleRejectedLot.updateMany({
+      where: { id: lotId, availableKg: { gte: qtyKg - 0.001 } },
+      data: { ...data, availableKg: { decrement: qtyKg } },
+    });
+    if (r.count !== 1) throw new BadRequestException('Not enough stock left in the selected rejected lot. Refresh and try again.');
+  }
+
+  /** Stock that may be transferred: unallocated stock at the source (RF-05). */
+  private async transferableKg(productId: string, locationId: string, stockCategory: string) {
+    if (stockCategory === StockCategory.PROCESSED_AVAILABLE) {
+      const a = await this.prisma.processedOutputLot.aggregate({
+        where: { productId, plantId: locationId, status: 'AVAILABLE', availableKg: { gt: 0.001 } },
+        _sum: { availableKg: true },
+      });
+      return Math.min(a._sum.availableKg || 0, await this.ledger.getAvailableKg(productId, locationId, stockCategory));
+    }
+    if (stockCategory === StockCategory.SAMPLE_REJECTED) {
+      const a = await this.prisma.sampleRejectedLot.aggregate({
+        where: { productId, plantId: locationId, availableKg: { gt: 0.001 } },
+        _sum: { availableKg: true },
+      });
+      return Math.min(a._sum.availableKg || 0, await this.ledger.getAvailableKg(productId, locationId, stockCategory));
+    }
+    return this.ledger.getAvailableKg(productId, locationId, stockCategory);
+  }
+
   async createTransfer(dto: CreateTransferDto, user: JwtPayload) {
     if (dto.sourceLocationId === dto.destLocationId) {
       throw new BadRequestException('Source and destination must differ');
     }
     // 22.12.26 RF-02/05: stock can only be sent from a location the user may change.
     this.access.assertCanModify(user, dto.sourceLocationId, 'stock');
-    const qtyKg = toKg(dto.quantity, dto.unit);
-    if (dto.stockCategory === StockCategory.PROCESSED_RESERVED) {
-      throw new BadRequestException('Cannot transfer reserved container stock');
+    const TRANSFERABLE: string[] = [StockCategory.RAW_MATERIAL, StockCategory.PROCESSED_AVAILABLE, StockCategory.SAMPLE_REJECTED];
+    if (!TRANSFERABLE.includes(dto.stockCategory)) {
+      throw new BadRequestException('Only raw material, processed (unallocated) or sample-rejected stock can be transferred');
     }
-    const avail = await this.ledger.getAvailableKg(dto.productId, dto.sourceLocationId, dto.stockCategory);
+    const [src, dst] = await Promise.all([
+      this.prisma.inventoryLocation.findUnique({ where: { id: dto.sourceLocationId } }),
+      this.prisma.inventoryLocation.findUnique({ where: { id: dto.destLocationId } }),
+    ]);
+    if (!src?.isActive || !dst?.isActive) throw new BadRequestException('Source or destination location not found');
+    const qtyKg = toKg(dto.quantity, dto.unit);
+    if (!(qtyKg > 0)) throw new BadRequestException('Quantity must be greater than zero');
+    if (dto.numberOfBags != null && dto.numberOfBags < 0) throw new BadRequestException('Number of bags cannot be negative');
+
     if (dto.rejectedLotId) {
       const lot = await this.prisma.sampleRejectedLot.findUnique({ where: { id: dto.rejectedLotId } });
       if (!lot || lot.availableKg < qtyKg - 0.001) throw new BadRequestException('Insufficient rejected stock');
-    } else if (avail < qtyKg - 0.001 && !dto.processedLotId) {
-      throw new BadRequestException(`Insufficient stock. Available: ${avail} kg`);
-    }
-    if (dto.processedLotId) {
+      if (lot.plantId !== dto.sourceLocationId) throw new BadRequestException('The selected rejected lot is not at the source location');
+      if (lot.productId !== dto.productId) throw new BadRequestException('Rejected lot product mismatch');
+    } else if (dto.processedLotId) {
       const lot = await this.prisma.processedOutputLot.findUnique({ where: { id: dto.processedLotId } });
-      if (!lot || lot.availableKg < qtyKg - 0.001) throw new BadRequestException('Insufficient processed lot');
+      if (!lot || lot.status !== 'AVAILABLE' || lot.availableKg < qtyKg - 0.001) throw new BadRequestException('Insufficient processed lot');
+      if (lot.plantId !== dto.sourceLocationId) throw new BadRequestException('The selected processed lot is not at the source location');
+      if (lot.productId !== dto.productId) throw new BadRequestException('Processed lot product mismatch');
+    } else {
+      const avail = await this.transferableKg(dto.productId, dto.sourceLocationId, dto.stockCategory);
+      if (avail < qtyKg - 0.001) throw new BadRequestException(`Insufficient stock at ${src.name}. Available: ${avail} kg`);
     }
 
-    const transferNumber = await this.nextNumber('TRF', 'transfer');
-    const row = await this.prisma.plantTransfer.create({
-      data: {
-        transferNumber,
-        transferDate: new Date(dto.transferDate),
-        sourceLocationId: dto.sourceLocationId,
-        destLocationId: dto.destLocationId,
-        stockCategory: dto.stockCategory,
-        productId: dto.productId,
-        processedLotId: dto.processedLotId,
-        rejectedLotId: dto.rejectedLotId,
-        productionRunId: dto.productionRunId,
-        quantityKg: qtyKg,
-        inputUnit: dto.unit.toUpperCase(),
-        remarks: dto.remarks,
-        status: TransferStatus.DRAFT,
-        createdById: user.sub,
-      },
-      include: { sourceLocation: true, destLocation: true, product: true },
+    const row = await this.tx(async (tx) => {
+      const transferNumber = await this.nextNumber('TRF', 'transfer', tx);
+      return tx.plantTransfer.create({
+        data: {
+          transferNumber,
+          transferDate: new Date(dto.transferDate),
+          sourceLocationId: dto.sourceLocationId,
+          destLocationId: dto.destLocationId,
+          stockCategory: dto.stockCategory,
+          productId: dto.productId,
+          processedLotId: dto.processedLotId,
+          rejectedLotId: dto.rejectedLotId,
+          productionRunId: dto.productionRunId,
+          quantityKg: qtyKg,
+          inputUnit: dto.unit.toUpperCase(),
+          numberOfBags: dto.numberOfBags ?? null,
+          remarks: dto.remarks,
+          status: TransferStatus.DRAFT,
+          createdById: user.sub,
+        },
+        include: { sourceLocation: true, destLocation: true, product: true },
+      });
     });
 
     await this.audit.log({
       module: 'TRANSFER',
       recordType: 'PlantTransfer',
-      recordNumber: transferNumber,
+      recordNumber: row.transferNumber,
       action: 'CREATED',
       changedById: user.sub,
     });
@@ -3087,45 +3149,60 @@ export class ProductionService {
     return row;
   }
 
+  /**
+   * RF-06: dispatch is a single transaction that first claims the transfer with a
+   * conditional status change (DRAFT|APPROVED → IN_TRANSIT). A second click / request
+   * changes zero rows and is rejected, so stock can never be deducted twice.
+   */
   async dispatchTransfer(id: string, user: JwtPayload) {
     const t = await this.prisma.plantTransfer.findUnique({ where: { id } });
     if (!t) throw new NotFoundException('Transfer not found');
     this.access.assertCanModify(user, t.sourceLocationId, 'stock');
     if (![TransferStatus.DRAFT, TransferStatus.APPROVED].includes(t.status as any)) {
-      throw new BadRequestException('Transfer cannot be dispatched');
+      throw new BadRequestException('Transfer cannot be dispatched (already dispatched or closed)');
     }
 
     await this.tx(async (tx) => {
+      const claimed = await tx.plantTransfer.updateMany({
+        where: { id, status: { in: [TransferStatus.DRAFT, TransferStatus.APPROVED] } },
+        data: { status: TransferStatus.IN_TRANSIT, dispatchDate: new Date(), dispatchedById: user.sub },
+      });
+      if (claimed.count !== 1) throw new BadRequestException('Transfer was already dispatched');
+
       if (t.rejectedLotId) {
-        await tx.sampleRejectedLot.update({
-          where: { id: t.rejectedLotId },
-          data: { availableKg: { decrement: t.quantityKg }, transferredKg: { increment: t.quantityKg }, status: RejectedStockStatus.TRANSFERRED },
+        await this.takeFromRejectedLot(tx, t.rejectedLotId, t.quantityKg, {
+          transferredKg: { increment: t.quantityKg },
+          status: RejectedStockStatus.TRANSFERRED,
         });
-      }
-      if (t.processedLotId) {
-        await tx.processedOutputLot.update({
-          where: { id: t.processedLotId },
-          data: { availableKg: { decrement: t.quantityKg } },
-        });
-      } else if (t.stockCategory === StockCategory.PROCESSED_AVAILABLE) {
-        // Product-level processed transfer: consume source lots FIFO so lot totals stay
-        // equal to the ledger, and remember the oldest source run for traceability.
-        const lots = await tx.processedOutputLot.findMany({
-          where: { productId: t.productId, plantId: t.sourceLocationId, status: 'AVAILABLE', availableKg: { gt: 0.001 } },
-          orderBy: { completionDate: 'asc' },
-        });
+      } else if (t.processedLotId) {
+        await this.takeFromProcessedLot(tx, t.processedLotId, t.quantityKg);
+      } else if (t.stockCategory === StockCategory.PROCESSED_AVAILABLE || t.stockCategory === StockCategory.SAMPLE_REJECTED) {
+        // Product-level transfer: consume source lots FIFO so lot totals stay equal to the
+        // ledger, and remember the oldest source run for traceability.
+        const processed = t.stockCategory === StockCategory.PROCESSED_AVAILABLE;
+        const lots = processed
+          ? await tx.processedOutputLot.findMany({
+              where: { productId: t.productId, plantId: t.sourceLocationId, status: 'AVAILABLE', availableKg: { gt: 0.001 } },
+              orderBy: { completionDate: 'asc' },
+            })
+          : await tx.sampleRejectedLot.findMany({
+              where: { productId: t.productId, plantId: t.sourceLocationId, availableKg: { gt: 0.001 } },
+              orderBy: { failureDate: 'asc' },
+            });
         let remaining = t.quantityKg;
         for (const lot of lots) {
           if (remaining <= 0.001) break;
-          const take = Math.min(lot.availableKg, remaining);
-          await tx.processedOutputLot.update({ where: { id: lot.id }, data: { availableKg: { decrement: take } } });
+          const take = Math.round(Math.min(lot.availableKg, remaining) * 1000) / 1000;
+          if (processed) await this.takeFromProcessedLot(tx, lot.id, take);
+          else await this.takeFromRejectedLot(tx, lot.id, take, { transferredKg: { increment: take } });
           remaining = Math.round((remaining - take) * 1000) / 1000;
         }
-        if (remaining > 0.001) throw new BadRequestException(`Only ${t.quantityKg - remaining} KG of processed lots available to transfer`);
+        if (remaining > 0.001) throw new BadRequestException(`Only ${Math.round((t.quantityKg - remaining) * 1000) / 1000} KG available at the source to transfer`);
         if (!t.productionRunId && lots[0]?.productionRunId) {
           await tx.plantTransfer.update({ where: { id }, data: { productionRunId: lots[0].productionRunId } });
         }
       }
+      // Source stock out (atomic, fails on insufficient stock → whole dispatch rolls back)
       await this.ledger.postTxn(tx, {
         txnType: LedgerTxnType.PLANT_TRANSFER_OUT,
         productId: t.productId,
@@ -3137,7 +3214,7 @@ export class ProductionService {
         referenceId: t.id,
         createdById: user.sub,
       });
-      // move to in-transit category at conceptual level
+      // In transit: booked against the destination but NOT available there until accepted.
       await this.ledger.postTxn(tx, {
         txnType: LedgerTxnType.PLANT_TRANSFER_OUT,
         productId: t.productId,
@@ -3147,10 +3224,6 @@ export class ProductionService {
         referenceType: 'TRANSFER',
         referenceId: t.id,
         createdById: user.sub,
-      });
-      await tx.plantTransfer.update({
-        where: { id },
-        data: { status: TransferStatus.IN_TRANSIT, dispatchDate: new Date() },
       });
     });
 
@@ -3168,16 +3241,41 @@ export class ProductionService {
     });
   }
 
+  /** Dedicated party for system-generated inwards of accepted transfers (decision 14). */
+  private async internalTransferSupplier(tx: Prisma.TransactionClient) {
+    const code = 'INTERNAL-TRANSFER';
+    const existing = await tx.supplier.findUnique({ where: { code } });
+    if (existing) return existing;
+    await tx.$executeRaw`INSERT INTO "Supplier" ("id", "code", "name", "isActive", "createdAt", "updatedAt")
+      VALUES (${randomUUID()}, ${code}, 'Internal Transfer', true, now(), now())
+      ON CONFLICT ("code") DO NOTHING`;
+    return tx.supplier.findUniqueOrThrow({ where: { code } });
+  }
+
+  /**
+   * RF-05/06: only the receiving side may accept (never the sender, creator or dispatcher).
+   * The acceptance claims the transfer with a conditional status change
+   * (IN_TRANSIT|DISPATCHED → RECEIVED) inside the same transaction as the stock movement,
+   * so a double click or two users accepting at once can add the stock only once.
+   */
   async receiveTransfer(id: string, user: JwtPayload) {
     const t = await this.prisma.plantTransfer.findUnique({ where: { id } });
     if (!t) throw new NotFoundException('Transfer not found');
     if (t.status !== TransferStatus.IN_TRANSIT && t.status !== TransferStatus.DISPATCHED) {
-      throw new BadRequestException('Transfer is not in transit');
+      throw new BadRequestException(t.status === TransferStatus.RECEIVED ? 'Transfer already accepted' : 'Transfer is not in transit');
     }
-    if (t.receivedDate) throw new BadRequestException('Transfer already received');
+    if (!this.access.canAccept(user, t)) {
+      throw new ForbiddenException('Only the receiving location can accept this transfer (the sender, creator or dispatcher cannot).');
+    }
 
     await this.tx(async (tx) => {
-      // reduce in-transit
+      const claimed = await tx.plantTransfer.updateMany({
+        where: { id, status: { in: [TransferStatus.IN_TRANSIT, TransferStatus.DISPATCHED] }, receivedDate: null },
+        data: { status: TransferStatus.RECEIVED, receivedDate: new Date(), receivedById: user.sub },
+      });
+      if (claimed.count !== 1) throw new BadRequestException('Transfer already accepted');
+
+      // Clear in-transit, then add to the destination category.
       await this.ledger.postTxn(tx, {
         txnType: LedgerTxnType.PLANT_TRANSFER_IN,
         productId: t.productId,
@@ -3188,14 +3286,10 @@ export class ProductionService {
         referenceId: t.id,
         createdById: user.sub,
       });
-      const destCategory =
-        t.stockCategory === StockCategory.SAMPLE_REJECTED
-          ? StockCategory.SAMPLE_REJECTED
-          : t.stockCategory;
       await this.ledger.postTxn(tx, {
         txnType: LedgerTxnType.PLANT_TRANSFER_IN,
         productId: t.productId,
-        stockCategory: destCategory,
+        stockCategory: t.stockCategory,
         destLocationId: t.destLocationId,
         quantityInKg: t.quantityKg,
         referenceType: 'TRANSFER',
@@ -3225,7 +3319,8 @@ export class ProductionService {
           },
         });
       }
-      if (t.rejectedLotId) {
+      if (t.stockCategory === StockCategory.SAMPLE_REJECTED) {
+        const fresh = await tx.plantTransfer.findUnique({ where: { id }, select: { productionRunId: true } });
         await tx.sampleRejectedLot.create({
           data: {
             lotNumber: `${t.transferNumber}-DST`,
@@ -3233,7 +3328,7 @@ export class ProductionService {
             quantityKg: t.quantityKg,
             availableKg: t.quantityKg,
             plantId: t.destLocationId,
-            productionRunId: t.productionRunId,
+            productionRunId: fresh?.productionRunId || t.productionRunId,
             failureDate: new Date(),
             failureRemarks: `Transferred via ${t.transferNumber} — remains sample-rejected`,
             status: RejectedStockStatus.AVAILABLE_FOR_SORTEX,
@@ -3241,35 +3336,14 @@ export class ProductionService {
         });
       }
 
-      await tx.plantTransfer.update({
-        where: { id },
-        data: {
-          status: TransferStatus.RECEIVED,
-          receivedDate: new Date(),
-          receivedById: user.sub,
-        },
-      });
-
-      // Section 14.2 & 14.4: Automatic linked Inward for all accepted transfers (Raw, Processed, Wastage, Rejected)
+      // Section 14.2 & 14.4: automatic linked Inward for accepted transfers (system-generated,
+      // no ledger row — the stock was already posted above — and never editable).
       const type =
         (await tx.inwardType.findFirst({ where: { code: 'DOMESTIC', isActive: true } })) ||
         (await tx.inwardType.findFirst({ where: { isActive: true } }));
-      const supplier =
-        (await tx.supplier.findFirst({ where: { isActive: true } })) ||
-        (await tx.supplier.create({ data: { name: 'Plant Transfer', code: 'TRF-PARTY' } }));
-      if (type && supplier) {
-        const year = new Date().getFullYear();
-        const prefix = `INW-${year}-`;
-        const latest = await tx.rawMaterialInward.findFirst({
-          where: { inwardNumber: { startsWith: prefix } },
-          orderBy: { inwardNumber: 'desc' },
-        });
-        let next = 1;
-        if (latest) {
-          const n = parseInt(latest.inwardNumber.split('-').pop() || '0', 10);
-          if (!isNaN(n)) next = n + 1;
-        }
-        const inwardNumber = `${prefix}${String(next).padStart(5, '0')}`;
+      if (type) {
+        const supplier = await this.internalTransferSupplier(tx);
+        const inwardNumber = await this.nextNumber('INW', 'inward', tx);
         const inward = await tx.rawMaterialInward.create({
           data: {
             inwardNumber,
@@ -3277,19 +3351,16 @@ export class ProductionService {
             inwardDate: new Date(),
             truckNumber: `TRF-${t.transferNumber}`,
             productId: t.productId,
-            numberOfBags: 0,
+            numberOfBags: t.numberOfBags ?? 0,
             weightKg: t.quantityKg,
             inputUnit: 'KG',
             inwardTypeId: type.id,
             locationId: t.destLocationId,
-            remarks: `Auto-linked from plant transfer ${t.transferNumber} (${t.stockCategory})`,
+            remarks: `Auto-linked from plant transfer ${t.transferNumber} (${t.stockCategory}) — system generated`,
             createdById: user.sub,
           },
         });
-        await tx.plantTransfer.update({
-          where: { id },
-          data: { linkedInwardId: inward.id },
-        });
+        await tx.plantTransfer.update({ where: { id }, data: { linkedInwardId: inward.id } });
       }
     });
 
@@ -3303,7 +3374,7 @@ export class ProductionService {
 
     return this.prisma.plantTransfer.findUnique({
       where: { id },
-      include: { sourceLocation: true, destLocation: true, product: true },
+      include: { sourceLocation: true, destLocation: true, product: true, receivedBy: { select: { id: true, name: true } } },
     });
   }
 

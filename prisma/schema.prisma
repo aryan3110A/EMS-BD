@@ -60,6 +60,7 @@ model User {
   sampleRecordsUpdated SampleRecord[] @relation("SampleUpdatedBy")
   plantTransfersCreated PlantTransfer[] @relation("TransferCreatedBy")
   plantTransfersReceived PlantTransfer[] @relation("TransferReceivedBy")
+  plantTransfersDispatched PlantTransfer[] @relation("TransferDispatchedBy")
   productionAuditLogs ProductionAuditLog[] @relation("ProductionAuditChangedBy")
   inventoryLedgerEntries InventoryLedgerEntry[] @relation("LedgerCreatedBy")
   jobWorksCreated     JobWork[]            @relation("JobWorkCreatedBy")
@@ -1170,9 +1171,13 @@ model PlantTransfer {
   productionRunId   String?
   quantityKg        Float
   inputUnit         String    @default("KG")
+  /// 22.12.26 RF-05: optional bag count recorded on the transfer
+  numberOfBags      Int?
   remarks           String?
   status            String    @default("DRAFT")
   createdById       String
+  /// 22.12.26 RF-06: who dispatched (may never accept the same transfer)
+  dispatchedById    String?
   dispatchDate      DateTime?
   receivedDate      DateTime?
   receivedById      String?
@@ -1187,6 +1192,7 @@ model PlantTransfer {
   rejectedLot    SampleRejectedLot? @relation(fields: [rejectedLotId], references: [id])
   productionRun  ProductionRun?     @relation(fields: [productionRunId], references: [id])
   createdBy      User               @relation("TransferCreatedBy", fields: [createdById], references: [id])
+  dispatchedBy   User?              @relation("TransferDispatchedBy", fields: [dispatchedById], references: [id])
   receivedBy     User?              @relation("TransferReceivedBy", fields: [receivedById], references: [id])
 
   @@index([status])
