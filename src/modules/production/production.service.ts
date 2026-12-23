@@ -432,15 +432,16 @@ export class ProductionService {
     const cur = await this.prisma.rawMaterialInward.findUnique({ where: { id }, include: { inputs: { select: { id: true } } } });
     if (!cur) throw new NotFoundException('Inward entry not found');
 
+    // 22.12.26 RF-02: permission first — both the current and the new location must belong to the user.
+    this.access.assertCanModify(user, cur.locationId, 'inward entries');
+    if (dto.locationId) this.access.assertCanModify(user, dto.locationId, 'inward entries');
+
     // 22.12.26 RF-06: inwards auto-created by an accepted transfer are system records; their
     // stock was posted by the transfer, so editing them would corrupt the balance.
     const linked = await this.prisma.plantTransfer.findFirst({ where: { linkedInwardId: id }, select: { transferNumber: true } });
     if (linked) {
       throw new BadRequestException(`This inward was generated automatically by transfer ${linked.transferNumber} and cannot be edited.`);
     }
-    // 22.12.26 RF-02: both the current and the new location must belong to the user.
-    this.access.assertCanModify(user, cur.locationId, 'inward entries');
-    if (dto.locationId) this.access.assertCanModify(user, dto.locationId, 'inward entries');
 
     const next = {
       supplierId: dto.supplierId ?? cur.supplierId,

@@ -551,7 +551,10 @@ section('rf09', async () => {
 section('conc', async () => {
   console.log('\nRF-06 foundation — atomic stock updates under concurrency');
   const { nedra, loc } = ctx;
-  const inw = (await call(nedra.token, 'GET', '/production/inwards')).data[0];
+  // A raw (non-roasted, non-system) Nedra inward: its product is stocked as RAW_MATERIAL.
+  const inw = (await call(nedra.token, 'GET', '/production/inwards')).data.find(
+    (i) => !i.systemGenerated && !['RNSS', 'RHSS'].includes(i.product?.code),
+  );
   const bal = async () =>
     ((await call(nedra.token, 'GET', `/production/inventory/balances?stockCategory=RAW_MATERIAL&productId=${inw.productId}`)).data[0] || {}).quantityKg || 0;
   const before = await bal();
