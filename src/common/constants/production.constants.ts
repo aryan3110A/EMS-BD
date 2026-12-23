@@ -24,14 +24,18 @@ export const ROASTING_PROCESS_TYPES: string[] = [
   ProcessType.SORTEX_ROASTING,
   ProcessType.ROASTING,
 ];
-export const isRoastingProcess = (t?: string | null) => !!t && ROASTING_PROCESS_TYPES.includes(t);
+export const isRoastingProcess = (t?: string | null) =>
+  !!t && ROASTING_PROCESS_TYPES.includes(t);
 /** Input is already cleaned → Stage 1 (cleaning) is not performed. */
-export const skipsCleaningStage = (t?: string | null) => t === ProcessType.SORTEX_ROASTING || t === ProcessType.ROASTING;
+export const skipsCleaningStage = (t?: string | null) =>
+  t === ProcessType.SORTEX_ROASTING || t === ProcessType.ROASTING;
 /** Input is already cleaned and sortexed → Stage 2 is not performed either. */
 export const skipsStage2 = (t?: string | null) => t === ProcessType.ROASTING;
 /** Stage 2 performs hulling (output would be HSS). */
 export const isHullingProcess = (t?: string | null) =>
-  t === ProcessType.HULLING_SORTEX || t === ProcessType.FULL_PROCESS || t === ProcessType.CLEANING_HULLING_SORTEX_ROASTING;
+  t === ProcessType.HULLING_SORTEX ||
+  t === ProcessType.FULL_PROCESS ||
+  t === ProcessType.CLEANING_HULLING_SORTEX_ROASTING;
 
 export const InputStockCategory = {
   NORMAL_RAW_MATERIAL: 'NORMAL_RAW_MATERIAL',

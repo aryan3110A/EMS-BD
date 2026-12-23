@@ -119,9 +119,13 @@ export class ProductionService {
    * Natural Sesame is never auto-converted to Hulled Sesame without Hulling + Sortex.
    */
   /** 22.12.26 RF-09: finished product of a roasting process. */
-  private static roastedOutputCode(processType: string, input?: { code: string; name: string } | null): 'RNSS' | 'RHSS' {
+  private static roastedOutputCode(
+    processType: string,
+    input?: { code: string; name: string } | null,
+  ): 'RNSS' | 'RHSS' {
     if (processType === ProcessType.CLEANING_SORTEX_ROASTING) return 'RNSS';
-    if (processType === ProcessType.CLEANING_HULLING_SORTEX_ROASTING) return 'RHSS';
+    if (processType === ProcessType.CLEANING_HULLING_SORTEX_ROASTING)
+      return 'RHSS';
     return ProductionService.nssFamily(input) ? 'RNSS' : 'RHSS';
   }
 
@@ -131,14 +135,23 @@ export class ProductionService {
    *  - Sortex + Roasting: Hulled Sesame (raw / purchased or processed) or Natural Sesame – Cleaned
    *  - Roasting: Natural Sesame – Sortexed, or processed (= sortexed) Hulled Sesame lot
    */
-  private static assertRoastingInput(processType: string, product: { code: string; name: string }, stockCategory: string) {
+  private static assertRoastingInput(
+    processType: string,
+    product: { code: string; name: string },
+    stockCategory: string,
+  ) {
     const fam = ProductionService.nssFamily(product);
     const hss = ProductionService.isHulledSesame(product);
     const raw = stockCategory === InputStockCategory.NORMAL_RAW_MATERIAL;
-    const processed = stockCategory === InputStockCategory.EXISTING_PROCESSED_STOCK;
-    if (!raw && !processed) throw new BadRequestException('Roasting runs take raw material or existing processed stock only');
+    const processed =
+      stockCategory === InputStockCategory.EXISTING_PROCESSED_STOCK;
+    if (!raw && !processed)
+      throw new BadRequestException(
+        'Roasting runs take raw material or existing processed stock only',
+      );
     const ok =
-      processType === ProcessType.CLEANING_SORTEX_ROASTING || processType === ProcessType.CLEANING_HULLING_SORTEX_ROASTING
+      processType === ProcessType.CLEANING_SORTEX_ROASTING ||
+      processType === ProcessType.CLEANING_HULLING_SORTEX_ROASTING
         ? !!fam && fam.form === 'RAW' && raw
         : processType === ProcessType.SORTEX_ROASTING
           ? hss || (!!fam && fam.form === 'CLEANED')
@@ -147,13 +160,19 @@ export class ProductionService {
             : false;
     if (!ok) {
       const why: Record<string, string> = {
-        [ProcessType.CLEANING_SORTEX_ROASTING]: 'Cleaning + Sortex + Roasting needs raw Natural Sesame Seeds.',
-        [ProcessType.CLEANING_HULLING_SORTEX_ROASTING]: 'Cleaning + Hulling + Sortex + Roasting needs raw Natural Sesame Seeds.',
-        [ProcessType.SORTEX_ROASTING]: 'Sortex + Roasting needs Hulled Sesame Seeds or Natural Sesame Seeds – Cleaned.',
+        [ProcessType.CLEANING_SORTEX_ROASTING]:
+          'Cleaning + Sortex + Roasting needs raw Natural Sesame Seeds.',
+        [ProcessType.CLEANING_HULLING_SORTEX_ROASTING]:
+          'Cleaning + Hulling + Sortex + Roasting needs raw Natural Sesame Seeds.',
+        [ProcessType.SORTEX_ROASTING]:
+          'Sortex + Roasting needs Hulled Sesame Seeds or Natural Sesame Seeds – Cleaned.',
         [ProcessType.ROASTING]:
           'Roasting only is allowed only for material that is already cleaned and sortexed (Natural Sesame Seeds – Sortexed or a processed Hulled Sesame lot). Stages cannot be skipped.',
       };
-      throw new BadRequestException(why[processType] || 'This input is not allowed for the selected process');
+      throw new BadRequestException(
+        why[processType] ||
+          'This input is not allowed for the selected process',
+      );
     }
   }
 
@@ -161,9 +180,19 @@ export class ProductionService {
     const input = await this.prisma.product.findUnique({ where: { id: run.productId } });
     if (isRoastingProcess(run.processType)) {
       const code = ProductionService.roastedOutputCode(run.processType, input);
-      const out = await this.prisma.product.findFirst({ where: { code, isActive: true } });
-      if (!out) throw new BadRequestException(`Product ${code} is missing from the product master`);
-      return { productId: out.id, productName: out.name, category: StockCategory.PROCESSED_AVAILABLE, note: null as string | null };
+      const out = await this.prisma.product.findFirst({
+        where: { code, isActive: true },
+      });
+      if (!out)
+        throw new BadRequestException(
+          `Product ${code} is missing from the product master`,
+        );
+      return {
+        productId: out.id,
+        productName: out.name,
+        category: StockCategory.PROCESSED_AVAILABLE,
+        note: null as string | null,
+      };
     }
     const hullingSortex = run.processType === ProcessType.HULLING_SORTEX || run.processType === ProcessType.FULL_PROCESS;
     const fam = ProductionService.nssFamily(input);
@@ -226,7 +255,8 @@ export class ProductionService {
     // Inside a transaction, serialise allocation per series so concurrent requests never
     // compute the same "max + 1" (lock is released at commit / rollback).
     if (client !== this.prisma) {
-      await (client as Prisma.TransactionClient).$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${full}))`;
+      await (client as Prisma.TransactionClient)
+        .$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${full}))`;
     }
     let latest: { n: string } | null = null;
     if (model === 'inward') {
@@ -302,7 +332,10 @@ export class ProductionService {
 
   listSuppliers() {
     // The system "Internal Transfer" party is only used for auto-linked transfer inwards.
-    return this.prisma.supplier.findMany({ where: { isActive: true, code: { not: 'INTERNAL-TRANSFER' } }, orderBy: { name: 'asc' } });
+    return this.prisma.supplier.findMany({
+      where: { isActive: true, code: { not: 'INTERNAL-TRANSFER' } },
+      orderBy: { name: 'asc' },
+    });
   }
 
   async createSupplier(dto: CreateSupplierDto) {
@@ -341,8 +374,11 @@ export class ProductionService {
     if ((dto.numberOfBags ?? 0) < 0) throw new BadRequestException('Number of bags cannot be negative');
 
     // 22.12.26 RF-11: roasted products arrive as finished (processed) stock, no production run.
-    const product = await this.prisma.product.findUnique({ where: { id: dto.productId } });
-    if (!product?.isActive) throw new BadRequestException('Product not found or inactive');
+    const product = await this.prisma.product.findUnique({
+      where: { id: dto.productId },
+    });
+    if (!product?.isActive)
+      throw new BadRequestException('Product not found or inactive');
     const roasted = ProductionService.isRoasted(product);
     let inwardNumber = '';
     const created = await this.tx(async (tx) => {
@@ -375,12 +411,16 @@ export class ProductionService {
       await this.ledger.postTxn(tx, {
         txnType: LedgerTxnType.RAW_MATERIAL_INWARD,
         productId: dto.productId,
-        stockCategory: roasted ? StockCategory.PROCESSED_AVAILABLE : StockCategory.RAW_MATERIAL,
+        stockCategory: roasted
+          ? StockCategory.PROCESSED_AVAILABLE
+          : StockCategory.RAW_MATERIAL,
         destLocationId: dto.locationId,
         quantityInKg: weightKg,
         referenceType: 'INWARD',
         referenceId: inward.id,
-        remarks: roasted ? `Inward ${inwardNumber} — finished roasted product` : `Inward ${inwardNumber}`,
+        remarks: roasted
+          ? `Inward ${inwardNumber} — finished roasted product`
+          : `Inward ${inwardNumber}`,
         createdById: user.sub,
       });
       if (roasted) await this.createInwardLot(tx, inward);
@@ -407,7 +447,13 @@ export class ProductionService {
 
   private createInwardLot(
     tx: Prisma.TransactionClient,
-    inward: { inwardNumber: string; productId: string; locationId: string; weightKg: number; inwardDate: Date },
+    inward: {
+      inwardNumber: string;
+      productId: string;
+      locationId: string;
+      weightKg: number;
+      inwardDate: Date;
+    },
   ) {
     return tx.processedOutputLot.create({
       data: {
@@ -434,13 +480,19 @@ export class ProductionService {
 
     // 22.12.26 RF-02: permission first — both the current and the new location must belong to the user.
     this.access.assertCanModify(user, cur.locationId, 'inward entries');
-    if (dto.locationId) this.access.assertCanModify(user, dto.locationId, 'inward entries');
+    if (dto.locationId)
+      this.access.assertCanModify(user, dto.locationId, 'inward entries');
 
     // 22.12.26 RF-06: inwards auto-created by an accepted transfer are system records; their
     // stock was posted by the transfer, so editing them would corrupt the balance.
-    const linked = await this.prisma.plantTransfer.findFirst({ where: { linkedInwardId: id }, select: { transferNumber: true } });
+    const linked = await this.prisma.plantTransfer.findFirst({
+      where: { linkedInwardId: id },
+      select: { transferNumber: true },
+    });
     if (linked) {
-      throw new BadRequestException(`This inward was generated automatically by transfer ${linked.transferNumber} and cannot be edited.`);
+      throw new BadRequestException(
+        `This inward was generated automatically by transfer ${linked.transferNumber} and cannot be edited.`,
+      );
     }
 
     const next = {
@@ -476,14 +528,27 @@ export class ProductionService {
     // RF-11: roasted inwards hold finished stock in a lot; it may only be corrected while untouched.
     const [curProduct, nextProduct] = await Promise.all([
       this.prisma.product.findUnique({ where: { id: cur.productId } }),
-      next.productId === cur.productId ? null : this.prisma.product.findUnique({ where: { id: next.productId } }),
+      next.productId === cur.productId
+        ? null
+        : this.prisma.product.findUnique({ where: { id: next.productId } }),
     ]);
     const wasRoasted = ProductionService.isRoasted(curProduct);
     const isRoasted = ProductionService.isRoasted(nextProduct ?? curProduct);
     const curLot = wasRoasted
-      ? await this.prisma.processedOutputLot.findUnique({ where: { lotNumber: ProductionService.inwardLotNumber(cur.inwardNumber) } })
+      ? await this.prisma.processedOutputLot.findUnique({
+          where: {
+            lotNumber: ProductionService.inwardLotNumber(cur.inwardNumber),
+          },
+        })
       : null;
-    if (stockChanged && wasRoasted && (!curLot || curLot.status !== 'AVAILABLE' || curLot.reservedKg > 0.001 || curLot.availableKg < cur.weightKg - 0.001)) {
+    if (
+      stockChanged &&
+      wasRoasted &&
+      (!curLot ||
+        curLot.status !== 'AVAILABLE' ||
+        curLot.reservedKg > 0.001 ||
+        curLot.availableKg < cur.weightKg - 0.001)
+    ) {
       throw new BadRequestException(
         'This roasted-product inward has already been used (allocated, transferred, sold or processed), so product, quantity and location cannot be changed. Date, truck, party, price and remarks can still be edited.',
       );
@@ -502,15 +567,25 @@ export class ProductionService {
         if (curLot) {
           // Claim the untouched lot (conditional: fails if it was used meanwhile).
           const claimed = await tx.processedOutputLot.updateMany({
-            where: { id: curLot.id, status: 'AVAILABLE', reservedKg: { lte: 0.001 }, availableKg: { gte: cur.weightKg - 0.001 } },
+            where: {
+              id: curLot.id,
+              status: 'AVAILABLE',
+              reservedKg: { lte: 0.001 },
+              availableKg: { gte: cur.weightKg - 0.001 },
+            },
             data: { availableKg: 0, quantityKg: 0, status: 'CANCELLED' },
           });
-          if (claimed.count !== 1) throw new BadRequestException('This inward lot was just used. Refresh and try again.');
+          if (claimed.count !== 1)
+            throw new BadRequestException(
+              'This inward lot was just used. Refresh and try again.',
+            );
         }
         await this.ledger.postTxn(tx, {
           txnType: LedgerTxnType.STOCK_ADJUSTMENT,
           productId: cur.productId,
-          stockCategory: wasRoasted ? StockCategory.PROCESSED_AVAILABLE : StockCategory.RAW_MATERIAL,
+          stockCategory: wasRoasted
+            ? StockCategory.PROCESSED_AVAILABLE
+            : StockCategory.RAW_MATERIAL,
           sourceLocationId: cur.locationId,
           quantityOutKg: cur.weightKg,
           referenceType: 'INWARD',
@@ -521,7 +596,9 @@ export class ProductionService {
         await this.ledger.postTxn(tx, {
           txnType: LedgerTxnType.STOCK_ADJUSTMENT,
           productId: next.productId,
-          stockCategory: isRoasted ? StockCategory.PROCESSED_AVAILABLE : StockCategory.RAW_MATERIAL,
+          stockCategory: isRoasted
+            ? StockCategory.PROCESSED_AVAILABLE
+            : StockCategory.RAW_MATERIAL,
           destLocationId: next.locationId,
           quantityInKg: next.weightKg,
           referenceType: 'INWARD',
@@ -533,10 +610,20 @@ export class ProductionService {
           if (curLot) {
             await tx.processedOutputLot.update({
               where: { id: curLot.id },
-              data: { productId: next.productId, plantId: next.locationId, quantityKg: next.weightKg, availableKg: next.weightKg, status: 'AVAILABLE', completionDate: next.inwardDate },
+              data: {
+                productId: next.productId,
+                plantId: next.locationId,
+                quantityKg: next.weightKg,
+                availableKg: next.weightKg,
+                status: 'AVAILABLE',
+                completionDate: next.inwardDate,
+              },
             });
           } else {
-            await this.createInwardLot(tx, { inwardNumber: cur.inwardNumber, ...next });
+            await this.createInwardLot(tx, {
+              inwardNumber: cur.inwardNumber,
+              ...next,
+            });
           }
         }
       }
@@ -594,12 +681,21 @@ export class ProductionService {
           select: { linkedInwardId: true, transferNumber: true },
         })
       : [];
-    const byInward = new Map(linked.map((l) => [l.linkedInwardId, l.transferNumber]));
-    return rows.map((r) => ({ ...r, systemGenerated: byInward.has(r.id), linkedTransferNumber: byInward.get(r.id) ?? null }));
+    const byInward = new Map(
+      linked.map((l) => [l.linkedInwardId, l.transferNumber]),
+    );
+    return rows.map((r) => ({
+      ...r,
+      systemGenerated: byInward.has(r.id),
+      linkedTransferNumber: byInward.get(r.id) ?? null,
+    }));
   }
 
   // ── Inventory ────────────────────────────────────────────
-  getBalances(query: { locationId?: string; productId?: string; stockCategory?: string }, user?: JwtPayload) {
+  getBalances(
+    query: { locationId?: string; productId?: string; stockCategory?: string },
+    user?: JwtPayload,
+  ) {
     const locationId = this.access.resolveViewLocation(user, query.locationId);
     return this.prisma.inventoryBalance.findMany({
       where: {
@@ -620,7 +716,9 @@ export class ProductionService {
    * information only, so it must not appear in the receiver's log before acceptance, and the
    * STOCK_IN_TRANSIT bookkeeping rows are never part of a location's log.
    */
-  private ledgerLocationWhere(locationId: string): Prisma.InventoryLedgerEntryWhereInput {
+  private ledgerLocationWhere(
+    locationId: string,
+  ): Prisma.InventoryLedgerEntryWhereInput {
     return {
       stockCategory: { not: StockCategory.STOCK_IN_TRANSIT },
       OR: [
@@ -630,7 +728,10 @@ export class ProductionService {
     };
   }
 
-  getLedger(query: { productId?: string; locationId?: string; take?: number }, user?: JwtPayload) {
+  getLedger(
+    query: { productId?: string; locationId?: string; take?: number },
+    user?: JwtPayload,
+  ) {
     const locationId = this.access.resolveViewLocation(user, query.locationId);
     return this.prisma.inventoryLedgerEntry.findMany({
       where: {
@@ -816,7 +917,10 @@ export class ProductionService {
   // ── Production runs ──────────────────────────────────────
   /** 22.12.26 RF-02: a run may only be changed by users allowed to modify its plant. */
   private async assertRunModifiable(runId: string, user: JwtPayload) {
-    const run = await this.prisma.productionRun.findUnique({ where: { id: runId }, select: { plantId: true } });
+    const run = await this.prisma.productionRun.findUnique({
+      where: { id: runId },
+      select: { plantId: true },
+    });
     if (!run) throw new NotFoundException('Production run not found');
     this.access.assertCanModify(user, run.plantId, 'production runs');
   }
@@ -824,7 +928,10 @@ export class ProductionService {
   listRuns(includeDeleted = false, user?: JwtPayload) {
     const plantId = this.access.resolveViewLocation(user);
     return this.prisma.productionRun.findMany({
-      where: { ...(includeDeleted ? {} : { deletedAt: null }), ...(plantId ? { plantId } : {}) },
+      where: {
+        ...(includeDeleted ? {} : { deletedAt: null }),
+        ...(plantId ? { plantId } : {}),
+      },
       include: {
         plant: true,
         product: true,
@@ -884,7 +991,8 @@ export class ProductionService {
     const stage1Product = fam ? run.product.name.replace(/\s*–\s*(Cleaned|Sortexed)$/i, '') + ' – Cleaned' : run.product.name;
     const stage2Performed = !cleaningOnly && !noStage2 && !!run.hullingFinalizedAt;
     const round = (n: number) => Math.round(n * 1000) / 1000;
-    const hullingStage = run.processType === ProcessType.CLEANING_HULLING_SORTEX_ROASTING;
+    const hullingStage =
+      run.processType === ProcessType.CLEANING_HULLING_SORTEX_ROASTING;
     const processLabel = roasting
       ? hullingStage
         ? 'Hulling + Sortex'
@@ -901,13 +1009,19 @@ export class ProductionService {
     const finalKg = roasting ? (roastingDone ? net : 0) : cleaningOnly ? (stage1Performed ? net : 0) : stage2Performed ? net : 0;
     const lots = await this.prisma.processedOutputLot.aggregate({ where: { productionRunId: id, status: 'AVAILABLE' }, _sum: { availableKg: true } });
     const outputIsFinal = out?.category === StockCategory.PROCESSED_AVAILABLE;
-    const intermediate = hullingStage ? 'Hulled Sesame Seeds' : fam ? `${fam.base === 'NSS2' ? 'Natural Sesame Seeds – Type 2' : 'Natural Sesame Seeds'} – Sortexed` : run.product.name;
+    const intermediate = hullingStage
+      ? 'Hulled Sesame Seeds'
+      : fam
+        ? `${fam.base === 'NSS2' ? 'Natural Sesame Seeds – Type 2' : 'Natural Sesame Seeds'} – Sortexed`
+        : run.product.name;
     const summary = {
       stage1: {
         performed: stage1Performed,
         inputProduct: run.product.name,
         inputKg: noCleaning ? 0 : run.totalInputKg,
-        processType: noCleaning ? 'Not Performed (input already cleaned)' : 'Cleaning',
+        processType: noCleaning
+          ? 'Not Performed (input already cleaned)'
+          : 'Cleaning',
         outputProduct: stage1Product,
         outputKg: stage1Performed ? stage1Out : 0,
         lossKg: stage1Performed ? round(run.totalInputKg - stage1Out) : 0,
@@ -917,10 +1031,18 @@ export class ProductionService {
         performed: stage2Performed,
         inputProduct: noCleaning ? run.product.name : stage1Product,
         inputKg: stage2Performed ? run.hullingInputKg : 0,
-        processType: cleaningOnly ? 'Not Performed' : noStage2 ? 'Not Performed (input already sortexed)' : processLabel,
-        outputProduct: roasting ? `${intermediate} (intermediate — not added to stock)` : out?.productName ?? run.product.name,
+        processType: cleaningOnly
+          ? 'Not Performed'
+          : noStage2
+            ? 'Not Performed (input already sortexed)'
+            : processLabel,
+        outputProduct: roasting
+          ? `${intermediate} (intermediate — not added to stock)`
+          : (out?.productName ?? run.product.name),
         outputKg: stage2Performed ? stage2Out : 0,
-        lossKg: stage2Performed ? round((run.hullingInputKg || 0) - stage2Out) : 0,
+        lossKg: stage2Performed
+          ? round((run.hullingInputKg || 0) - stage2Out)
+          : 0,
         byProductsKg: run.hullingWastageKg || 0,
       },
       ...(roasting
@@ -996,10 +1118,16 @@ export class ProductionService {
     if (!product?.isActive) throw new BadRequestException('Product not found or inactive');
     // 22.12.26 RF-09/10: roasted products are finished goods; roasting inputs are validated per process.
     if (ProductionService.isRoasted(product)) {
-      throw new BadRequestException('Roasted products are finished goods and cannot be processed further.');
+      throw new BadRequestException(
+        'Roasted products are finished goods and cannot be processed further.',
+      );
     }
     if (isRoastingProcess(dto.processType)) {
-      ProductionService.assertRoastingInput(dto.processType, product, dto.stockCategory);
+      ProductionService.assertRoastingInput(
+        dto.processType,
+        product,
+        dto.stockCategory,
+      );
     }
 
     // Section 5.3 & 20.E: Hulling + Sortex must only be available for Natural Sesame Seeds.
@@ -1057,7 +1185,9 @@ export class ProductionService {
     // RF-09: skipped stages (input already cleaned / sortexed) go straight to Stage 2 / Stage 3 WIP.
     const noCleaning = skipsCleaningStage(dto.processType);
     const noStage2 = skipsStage2(dto.processType);
-    const issueTo = noCleaning ? StockCategory.WIP_HULLING : StockCategory.WIP_CLEANING;
+    const issueTo = noCleaning
+      ? StockCategory.WIP_HULLING
+      : StockCategory.WIP_CLEANING;
     const startedAt = new Date(dto.startDate);
     let productionNumber = '';
     const run = await this.tx(async (tx) => {
@@ -1073,8 +1203,12 @@ export class ProductionService {
             : noCleaning
               ? ProductionRunStatus.HULLING_IN_PROGRESS
               : ProductionRunStatus.CLEANING_IN_PROGRESS,
-          ...(noCleaning ? { cleaningFinalizedAt: startedAt, hullingInputKg: qtyKg } : {}),
-          ...(noStage2 ? { hullingFinalizedAt: startedAt, roastingInputKg: qtyKg } : {}),
+          ...(noCleaning
+            ? { cleaningFinalizedAt: startedAt, hullingInputKg: qtyKg }
+            : {}),
+          ...(noStage2
+            ? { hullingFinalizedAt: startedAt, roastingInputKg: qtyKg }
+            : {}),
           startDate: new Date(dto.startDate),
           totalInputKg: qtyKg,
           remarks: dto.remarks,
@@ -1132,7 +1266,10 @@ export class ProductionService {
             status: WastageLotStatus.PARTIALLY_REPROCESSED,
           },
         });
-        if (w.count !== 1) throw new BadRequestException('Not enough stock left in the selected wastage lot. Refresh and try again.');
+        if (w.count !== 1)
+          throw new BadRequestException(
+            'Not enough stock left in the selected wastage lot. Refresh and try again.',
+          );
         await this.ledger.postTxn(tx, {
           txnType: LedgerTxnType.WASTAGE_REPROCESS_ISSUE,
           productId: dto.productId,
@@ -1751,7 +1888,9 @@ export class ProductionService {
           ...(roasting ? { roastingInputKg: net } : {}),
           wastageAlert: roasting ? false : alert,
           hullingFinalizedAt: new Date(),
-          status: roasting ? ProductionRunStatus.ROASTING_IN_PROGRESS : ProductionRunStatus.AWAITING_FINALISATION,
+          status: roasting
+            ? ProductionRunStatus.ROASTING_IN_PROGRESS
+            : ProductionRunStatus.AWAITING_FINALISATION,
         },
       });
     });
@@ -1773,21 +1912,41 @@ export class ProductionService {
    * Roasting-only). The operator enters the actual roasted output; loss = input − output.
    * No stock moves here; Finalise posts the roasted product and writes the loss off.
    */
-  async submitRoasting(runId: string, dto: RoastingResultDto, user: JwtPayload) {
+  async submitRoasting(
+    runId: string,
+    dto: RoastingResultDto,
+    user: JwtPayload,
+  ) {
     await this.assertRunModifiable(runId, user);
     const run = await this.getRun(runId);
-    if (!isRoastingProcess(run.processType)) throw new BadRequestException('This run has no roasting stage');
-    if (run.deletedAt || run.finalisedAt || run.status === ProductionRunStatus.COMPLETED) {
+    if (!isRoastingProcess(run.processType))
+      throw new BadRequestException('This run has no roasting stage');
+    if (
+      run.deletedAt ||
+      run.finalisedAt ||
+      run.status === ProductionRunStatus.COMPLETED
+    ) {
       throw new BadRequestException('Production is already finalised');
     }
-    if (!run.cleaningFinalizedAt || !run.hullingFinalizedAt) throw new BadRequestException('Complete the previous stages before roasting');
-    if (run.roastingFinalizedAt) throw new BadRequestException('Roasting already submitted');
+    if (!run.cleaningFinalizedAt || !run.hullingFinalizedAt)
+      throw new BadRequestException(
+        'Complete the previous stages before roasting',
+      );
+    if (run.roastingFinalizedAt)
+      throw new BadRequestException('Roasting already submitted');
     const input = Math.round((run.roastingInputKg || 0) * 1000) / 1000;
     const out = Math.round(Number(dto.actualRoastedOutputKg) * 1000) / 1000;
-    if (!Number.isFinite(out) || out < 0) throw new BadRequestException('Actual roasted output cannot be negative');
-    if (out > input + 0.001) throw new BadRequestException(`Roasted output cannot exceed the roasting input (${input} KG)`);
+    if (!Number.isFinite(out) || out < 0)
+      throw new BadRequestException('Actual roasted output cannot be negative');
+    if (out > input + 0.001)
+      throw new BadRequestException(
+        `Roasted output cannot exceed the roasting input (${input} KG)`,
+      );
     const loss = Math.round((input - out) * 1000) / 1000;
-    const overallPct = run.totalInputKg > 0 ? ((run.totalInputKg - out) / run.totalInputKg) * 100 : 0;
+    const overallPct =
+      run.totalInputKg > 0
+        ? ((run.totalInputKg - out) / run.totalInputKg) * 100
+        : 0;
     const claimed = await this.prisma.productionRun.updateMany({
       where: { id: runId, roastingFinalizedAt: null, finalisedAt: null },
       data: {
@@ -1798,7 +1957,8 @@ export class ProductionService {
         status: ProductionRunStatus.AWAITING_FINALISATION,
       },
     });
-    if (claimed.count !== 1) throw new BadRequestException('Roasting already submitted');
+    if (claimed.count !== 1)
+      throw new BadRequestException('Roasting already submitted');
     await this.audit.log({
       module: 'PRODUCTION',
       recordType: 'Roasting',
@@ -1818,7 +1978,9 @@ export class ProductionService {
       throw new BadRequestException('Production already finalised');
     }
     if (isRoastingProcess(run.processType) && !run.roastingFinalizedAt) {
-      throw new BadRequestException('Complete the roasting stage before finalisation');
+      throw new BadRequestException(
+        'Complete the roasting stage before finalisation',
+      );
     }
     if (run.processType === ProcessType.CLEANING) {
       if (!run.cleaningFinalizedAt) throw new BadRequestException('Complete cleaning before finalisation');
@@ -2000,7 +2162,10 @@ export class ProductionService {
       }
 
       // RF-09: roasting loss leaves WIP (no wastage lot — loss figure only).
-      if (isRoastingProcess(run.processType) && (run.roastingLossKg || 0) > 0.001) {
+      if (
+        isRoastingProcess(run.processType) &&
+        (run.roastingLossKg || 0) > 0.001
+      ) {
         await this.ledger.postTxn(tx, {
           txnType: LedgerTxnType.ROASTING_LOSS,
           productId: run.productId,
@@ -2293,8 +2458,14 @@ export class ProductionService {
   }
 
   /** Authoritative available processed qty by product/location (lots). */
-  async getProcessedStockForFulfilment(productId?: string, requestedLocationId?: string, user?: JwtPayload) {
-    const locationId = user ? this.access.resolveViewLocation(user, requestedLocationId) : requestedLocationId;
+  async getProcessedStockForFulfilment(
+    productId?: string,
+    requestedLocationId?: string,
+    user?: JwtPayload,
+  ) {
+    const locationId = user
+      ? this.access.resolveViewLocation(user, requestedLocationId)
+      : requestedLocationId;
     const lots = await this.prisma.processedOutputLot.findMany({
       where: {
         availableKg: { gt: 0.001 },
@@ -2485,8 +2656,14 @@ export class ProductionService {
     });
   }
 
-  listWastageLots(filters?: { productId?: string; locationId?: string }, user?: JwtPayload) {
-    const locationId = this.access.resolveViewLocation(user, filters?.locationId);
+  listWastageLots(
+    filters?: { productId?: string; locationId?: string },
+    user?: JwtPayload,
+  ) {
+    const locationId = this.access.resolveViewLocation(
+      user,
+      filters?.locationId,
+    );
     filters = { ...filters, locationId };
     return this.prisma.wastageLot.findMany({
       where: {
@@ -2776,7 +2953,11 @@ export class ProductionService {
     const wipKg = sum([StockCategory.WIP_CLEANING, StockCategory.WIP_HULLING]);
     const allocatedKg = sum([StockCategory.PROCESSED_RESERVED]);
     const dispatched = await this.prisma.inventoryLedgerEntry.aggregate({
-      where: { productId, txnType: LedgerTxnType.CONTAINER_DISPATCH, ...(locationId ? { sourceLocationId: locationId } : {}) },
+      where: {
+        productId,
+        txnType: LedgerTxnType.CONTAINER_DISPATCH,
+        ...(locationId ? { sourceLocationId: locationId } : {}),
+      },
       _sum: { quantityOutKg: true },
     });
     const unassignedKg = Math.round((lots._sum.availableKg || 0) * 1000) / 1000;
@@ -2836,7 +3017,9 @@ export class ProductionService {
   async getInventoryLocationSummary(user?: JwtPayload) {
     const only = this.access.resolveViewLocation(user);
     const [locations, balances, lots, outgoing] = await Promise.all([
-      this.prisma.inventoryLocation.findMany({ where: { isActive: true, ...(only ? { id: only } : {}) } }),
+      this.prisma.inventoryLocation.findMany({
+        where: { isActive: true, ...(only ? { id: only } : {}) },
+      }),
       this.prisma.inventoryBalance.groupBy({
         by: ['locationId', 'stockCategory'],
         where: { quantityKg: { gt: 0 }, ...(only ? { locationId: only } : {}) },
@@ -2844,12 +3027,21 @@ export class ProductionService {
       }),
       this.prisma.processedOutputLot.groupBy({
         by: ['plantId'],
-        where: { availableKg: { gt: 0.001 }, status: 'AVAILABLE', ...(only ? { plantId: only } : {}) },
+        where: {
+          availableKg: { gt: 0.001 },
+          status: 'AVAILABLE',
+          ...(only ? { plantId: only } : {}),
+        },
         _sum: { availableKg: true },
       }),
       this.prisma.plantTransfer.groupBy({
         by: ['sourceLocationId'],
-        where: { status: { in: [TransferStatus.IN_TRANSIT, TransferStatus.DISPATCHED] }, ...(only ? { sourceLocationId: only } : {}) },
+        where: {
+          status: {
+            in: [TransferStatus.IN_TRANSIT, TransferStatus.DISPATCHED],
+          },
+          ...(only ? { sourceLocationId: only } : {}),
+        },
         _sum: { quantityKg: true },
       }),
     ]);
@@ -2866,8 +3058,13 @@ export class ProductionService {
     const order = ['BHRAMANWADA', 'NEDRA', 'INHOUSE'];
     const rows = locations.map((l) => {
       const at = (cats: string[]) =>
-        balances.filter((b) => b.locationId === l.id && cats.includes(b.stockCategory)).reduce((s, b) => s + (b._sum.quantityKg || 0), 0);
-      const processedKg = lots.find((x) => x.plantId === l.id)?._sum.availableKg || 0;
+        balances
+          .filter(
+            (b) => b.locationId === l.id && cats.includes(b.stockCategory),
+          )
+          .reduce((s, b) => s + (b._sum.quantityKg || 0), 0);
+      const processedKg =
+        lots.find((x) => x.plantId === l.id)?._sum.availableKg || 0;
       const rawKg = at([StockCategory.RAW_MATERIAL]);
       const totalKg = at(COUNTED) + processedKg;
       return {
@@ -2878,14 +3075,26 @@ export class ProductionService {
         processedKg: r3(processedKg + at([StockCategory.PROCESSED_RESERVED])),
         totalKg: r3(totalKg),
         incomingTransitKg: r3(at([StockCategory.STOCK_IN_TRANSIT])),
-        outgoingTransitKg: r3(outgoing.find((o) => o.sourceLocationId === l.id)?._sum.quantityKg || 0),
+        outgoingTransitKg: r3(
+          outgoing.find((o) => o.sourceLocationId === l.id)?._sum.quantityKg ||
+            0,
+        ),
       };
     });
-    const rank = (c: string) => (order.indexOf(c) === -1 ? 99 : order.indexOf(c));
+    const rank = (c: string) =>
+      order.indexOf(c) === -1 ? 99 : order.indexOf(c);
     const locs = rows
       // Locations outside the three main sites (e.g. Outside Warehouse) only appear when they hold stock.
-      .filter((r) => order.includes(r.code) || r.totalKg > 0.001 || r.incomingTransitKg > 0.001 || r.outgoingTransitKg > 0.001)
-      .sort((a, b) => rank(a.code) - rank(b.code) || a.name.localeCompare(b.name));
+      .filter(
+        (r) =>
+          order.includes(r.code) ||
+          r.totalKg > 0.001 ||
+          r.incomingTransitKg > 0.001 ||
+          r.outgoingTransitKg > 0.001,
+      )
+      .sort(
+        (a, b) => rank(a.code) - rank(b.code) || a.name.localeCompare(b.name),
+      );
     return {
       restricted: !!only,
       locations: locs,
@@ -2901,7 +3110,10 @@ export class ProductionService {
   }
 
   async getInventoryByProduct(requestedLocationId?: string, user?: JwtPayload) {
-    const locationId = this.access.resolveViewLocation(user, requestedLocationId);
+    const locationId = this.access.resolveViewLocation(
+      user,
+      requestedLocationId,
+    );
     const balances = await this.prisma.inventoryBalance.findMany({
       where: {
         quantityKg: { gt: 0 },
@@ -2963,7 +3175,12 @@ export class ProductionService {
       // available there until accepted — shown separately, never part of a location total.
       else if (b.stockCategory === StockCategory.STOCK_IN_TRANSIT) row.transitKg += q;
       else continue;
-      row.totalKg = row.rawKg + row.wipKg + row.processedKg + row.wastageKg + row.rejectedKg;
+      row.totalKg =
+        row.rawKg +
+        row.wipKg +
+        row.processedKg +
+        row.wastageKg +
+        row.rejectedKg;
       byProduct.set(b.productId, row);
     }
 
@@ -2996,7 +3213,12 @@ export class ProductionService {
         });
       } else {
         row.processedKg = kg;
-        row.totalKg = row.rawKg + row.wipKg + row.processedKg + row.wastageKg + row.rejectedKg;
+        row.totalKg =
+          row.rawKg +
+          row.wipKg +
+          row.processedKg +
+          row.wastageKg +
+          row.rejectedKg;
       }
     }
 
@@ -3016,18 +3238,35 @@ export class ProductionService {
     const outgoing = locationId
       ? await this.prisma.plantTransfer.groupBy({
           by: ['productId'],
-          where: { sourceLocationId: locationId, status: { in: [TransferStatus.IN_TRANSIT, TransferStatus.DISPATCHED] } },
+          where: {
+            sourceLocationId: locationId,
+            status: {
+              in: [TransferStatus.IN_TRANSIT, TransferStatus.DISPATCHED],
+            },
+          },
           _sum: { quantityKg: true },
         })
       : [];
-    const outgoingMap = new Map(outgoing.map((r) => [r.productId, r._sum.quantityKg || 0]));
+    const outgoingMap = new Map(
+      outgoing.map((r) => [r.productId, r._sum.quantityKg || 0]),
+    );
     for (const o of outgoing) {
       if (byProduct.has(o.productId)) continue;
-      const product = await this.prisma.product.findUnique({ where: { id: o.productId } });
+      const product = await this.prisma.product.findUnique({
+        where: { id: o.productId },
+      });
       if (!product) continue;
       byProduct.set(o.productId, {
-        productId: o.productId, productCode: product.code, productName: product.name,
-        totalKg: 0, rawKg: 0, wipKg: 0, processedKg: 0, wastageKg: 0, rejectedKg: 0, transitKg: 0,
+        productId: o.productId,
+        productCode: product.code,
+        productName: product.name,
+        totalKg: 0,
+        rawKg: 0,
+        wipKg: 0,
+        processedKg: 0,
+        wastageKg: 0,
+        rejectedKg: 0,
+        transitKg: 0,
       });
     }
     const pending = await this.getPendingContracts();
@@ -3052,7 +3291,8 @@ export class ProductionService {
         /** Incoming – in transit (booked here, not yet accepted). Consolidated view: all in-transit stock. */
         incomingTransitKg: Math.round(r.transitKg * 1000) / 1000,
         /** Dispatched – in transit from this location, awaiting the receiver. */
-        outgoingTransitKg: Math.round((outgoingMap.get(r.productId) || 0) * 1000) / 1000,
+        outgoingTransitKg:
+          Math.round((outgoingMap.get(r.productId) || 0) * 1000) / 1000,
       }))
       .sort((a, b) => a.productName.localeCompare(b.productName));
   }
@@ -3246,7 +3486,9 @@ export class ProductionService {
     // 22.12.26 RF-01/05: plant-restricted users see only transfers involving their plant.
     const loc = this.access.resolveViewLocation(user);
     const rows = await this.prisma.plantTransfer.findMany({
-      where: loc ? { OR: [{ sourceLocationId: loc }, { destLocationId: loc }] } : {},
+      where: loc
+        ? { OR: [{ sourceLocationId: loc }, { destLocationId: loc }] }
+        : {},
       include: {
         sourceLocation: true,
         destLocation: true,
@@ -3267,37 +3509,67 @@ export class ProductionService {
   }
 
   /** 22.12.26 RF-06: conditional lot decrement — never below zero, safe under concurrency. */
-  private async takeFromProcessedLot(tx: Prisma.TransactionClient, lotId: string, qtyKg: number) {
+  private async takeFromProcessedLot(
+    tx: Prisma.TransactionClient,
+    lotId: string,
+    qtyKg: number,
+  ) {
     const r = await tx.processedOutputLot.updateMany({
       where: { id: lotId, availableKg: { gte: qtyKg - 0.001 } },
       data: { availableKg: { decrement: qtyKg } },
     });
-    if (r.count !== 1) throw new BadRequestException('Not enough stock left in the selected lot (it may have just been used). Refresh and try again.');
+    if (r.count !== 1)
+      throw new BadRequestException(
+        'Not enough stock left in the selected lot (it may have just been used). Refresh and try again.',
+      );
   }
 
-  private async takeFromRejectedLot(tx: Prisma.TransactionClient, lotId: string, qtyKg: number, data: Prisma.SampleRejectedLotUpdateManyMutationInput) {
+  private async takeFromRejectedLot(
+    tx: Prisma.TransactionClient,
+    lotId: string,
+    qtyKg: number,
+    data: Prisma.SampleRejectedLotUpdateManyMutationInput,
+  ) {
     const r = await tx.sampleRejectedLot.updateMany({
       where: { id: lotId, availableKg: { gte: qtyKg - 0.001 } },
       data: { ...data, availableKg: { decrement: qtyKg } },
     });
-    if (r.count !== 1) throw new BadRequestException('Not enough stock left in the selected rejected lot. Refresh and try again.');
+    if (r.count !== 1)
+      throw new BadRequestException(
+        'Not enough stock left in the selected rejected lot. Refresh and try again.',
+      );
   }
 
   /** Stock that may be transferred: unallocated stock at the source (RF-05). */
-  private async transferableKg(productId: string, locationId: string, stockCategory: string) {
+  private async transferableKg(
+    productId: string,
+    locationId: string,
+    stockCategory: string,
+  ) {
     if (stockCategory === StockCategory.PROCESSED_AVAILABLE) {
       const a = await this.prisma.processedOutputLot.aggregate({
-        where: { productId, plantId: locationId, status: 'AVAILABLE', availableKg: { gt: 0.001 } },
+        where: {
+          productId,
+          plantId: locationId,
+          status: 'AVAILABLE',
+          availableKg: { gt: 0.001 },
+        },
         _sum: { availableKg: true },
       });
-      return Math.min(a._sum.availableKg || 0, await this.ledger.getAvailableKg(productId, locationId, stockCategory));
+      return Math.min(
+        a._sum.availableKg || 0,
+        await this.ledger.getAvailableKg(productId, locationId, stockCategory),
+      );
     }
     if (stockCategory === StockCategory.SAMPLE_REJECTED) {
       const a = await this.prisma.sampleRejectedLot.aggregate({
         where: { productId, plantId: locationId, availableKg: { gt: 0.001 } },
         _sum: { availableKg: true },
       });
-      return Math.min(a._sum.availableKg || 0, await this.ledger.getAvailableKg(productId, locationId, stockCategory));
+      return Math.min(
+        a._sum.availableKg || 0,
+        await this.ledger.getAvailableKg(productId, locationId, stockCategory),
+      );
     }
     return this.ledger.getAvailableKg(productId, locationId, stockCategory);
   }
@@ -3308,18 +3580,31 @@ export class ProductionService {
     }
     // 22.12.26 RF-02/05: stock can only be sent from a location the user may change.
     this.access.assertCanModify(user, dto.sourceLocationId, 'stock');
-    const TRANSFERABLE: string[] = [StockCategory.RAW_MATERIAL, StockCategory.PROCESSED_AVAILABLE, StockCategory.SAMPLE_REJECTED];
+    const TRANSFERABLE: string[] = [
+      StockCategory.RAW_MATERIAL,
+      StockCategory.PROCESSED_AVAILABLE,
+      StockCategory.SAMPLE_REJECTED,
+    ];
     if (!TRANSFERABLE.includes(dto.stockCategory)) {
-      throw new BadRequestException('Only raw material, processed (unallocated) or sample-rejected stock can be transferred');
+      throw new BadRequestException(
+        'Only raw material, processed (unallocated) or sample-rejected stock can be transferred',
+      );
     }
     const [src, dst] = await Promise.all([
-      this.prisma.inventoryLocation.findUnique({ where: { id: dto.sourceLocationId } }),
-      this.prisma.inventoryLocation.findUnique({ where: { id: dto.destLocationId } }),
+      this.prisma.inventoryLocation.findUnique({
+        where: { id: dto.sourceLocationId },
+      }),
+      this.prisma.inventoryLocation.findUnique({
+        where: { id: dto.destLocationId },
+      }),
     ]);
-    if (!src?.isActive || !dst?.isActive) throw new BadRequestException('Source or destination location not found');
+    if (!src?.isActive || !dst?.isActive)
+      throw new BadRequestException('Source or destination location not found');
     const qtyKg = toKg(dto.quantity, dto.unit);
-    if (!(qtyKg > 0)) throw new BadRequestException('Quantity must be greater than zero');
-    if (dto.numberOfBags != null && dto.numberOfBags < 0) throw new BadRequestException('Number of bags cannot be negative');
+    if (!(qtyKg > 0))
+      throw new BadRequestException('Quantity must be greater than zero');
+    if (dto.numberOfBags != null && dto.numberOfBags < 0)
+      throw new BadRequestException('Number of bags cannot be negative');
 
     if (dto.rejectedLotId) {
       const lot = await this.prisma.sampleRejectedLot.findUnique({ where: { id: dto.rejectedLotId } });
@@ -3332,8 +3617,15 @@ export class ProductionService {
       if (lot.plantId !== dto.sourceLocationId) throw new BadRequestException('The selected processed lot is not at the source location');
       if (lot.productId !== dto.productId) throw new BadRequestException('Processed lot product mismatch');
     } else {
-      const avail = await this.transferableKg(dto.productId, dto.sourceLocationId, dto.stockCategory);
-      if (avail < qtyKg - 0.001) throw new BadRequestException(`Insufficient stock at ${src.name}. Available: ${avail} kg`);
+      const avail = await this.transferableKg(
+        dto.productId,
+        dto.sourceLocationId,
+        dto.stockCategory,
+      );
+      if (avail < qtyKg - 0.001)
+        throw new BadRequestException(
+          `Insufficient stock at ${src.name}. Available: ${avail} kg`,
+        );
     }
 
     const row = await this.tx(async (tx) => {
@@ -3399,10 +3691,18 @@ export class ProductionService {
 
     await this.tx(async (tx) => {
       const claimed = await tx.plantTransfer.updateMany({
-        where: { id, status: { in: [TransferStatus.DRAFT, TransferStatus.APPROVED] } },
-        data: { status: TransferStatus.IN_TRANSIT, dispatchDate: new Date(), dispatchedById: user.sub },
+        where: {
+          id,
+          status: { in: [TransferStatus.DRAFT, TransferStatus.APPROVED] },
+        },
+        data: {
+          status: TransferStatus.IN_TRANSIT,
+          dispatchDate: new Date(),
+          dispatchedById: user.sub,
+        },
       });
-      if (claimed.count !== 1) throw new BadRequestException('Transfer was already dispatched');
+      if (claimed.count !== 1)
+        throw new BadRequestException('Transfer was already dispatched');
 
       if (t.rejectedLotId) {
         await this.takeFromRejectedLot(tx, t.rejectedLotId, t.quantityKg, {
@@ -3411,28 +3711,47 @@ export class ProductionService {
         });
       } else if (t.processedLotId) {
         await this.takeFromProcessedLot(tx, t.processedLotId, t.quantityKg);
-      } else if (t.stockCategory === StockCategory.PROCESSED_AVAILABLE || t.stockCategory === StockCategory.SAMPLE_REJECTED) {
+      } else if (
+        t.stockCategory === StockCategory.PROCESSED_AVAILABLE ||
+        t.stockCategory === StockCategory.SAMPLE_REJECTED
+      ) {
         // Product-level transfer: consume source lots FIFO so lot totals stay equal to the
         // ledger, and remember the oldest source run for traceability.
         const processed = t.stockCategory === StockCategory.PROCESSED_AVAILABLE;
         const lots = processed
           ? await tx.processedOutputLot.findMany({
-              where: { productId: t.productId, plantId: t.sourceLocationId, status: 'AVAILABLE', availableKg: { gt: 0.001 } },
+              where: {
+                productId: t.productId,
+                plantId: t.sourceLocationId,
+                status: 'AVAILABLE',
+                availableKg: { gt: 0.001 },
+              },
               orderBy: { completionDate: 'asc' },
             })
           : await tx.sampleRejectedLot.findMany({
-              where: { productId: t.productId, plantId: t.sourceLocationId, availableKg: { gt: 0.001 } },
+              where: {
+                productId: t.productId,
+                plantId: t.sourceLocationId,
+                availableKg: { gt: 0.001 },
+              },
               orderBy: { failureDate: 'asc' },
             });
         let remaining = t.quantityKg;
         for (const lot of lots) {
           if (remaining <= 0.001) break;
-          const take = Math.round(Math.min(lot.availableKg, remaining) * 1000) / 1000;
+          const take =
+            Math.round(Math.min(lot.availableKg, remaining) * 1000) / 1000;
           if (processed) await this.takeFromProcessedLot(tx, lot.id, take);
-          else await this.takeFromRejectedLot(tx, lot.id, take, { transferredKg: { increment: take } });
+          else
+            await this.takeFromRejectedLot(tx, lot.id, take, {
+              transferredKg: { increment: take },
+            });
           remaining = Math.round((remaining - take) * 1000) / 1000;
         }
-        if (remaining > 0.001) throw new BadRequestException(`Only ${Math.round((t.quantityKg - remaining) * 1000) / 1000} KG available at the source to transfer`);
+        if (remaining > 0.001)
+          throw new BadRequestException(
+            `Only ${Math.round((t.quantityKg - remaining) * 1000) / 1000} KG available at the source to transfer`,
+          );
         if (!t.productionRunId && lots[0]?.productionRunId) {
           await tx.plantTransfer.update({ where: { id }, data: { productionRunId: lots[0].productionRunId } });
         }
@@ -3500,15 +3819,28 @@ export class ProductionService {
       throw new BadRequestException(t.status === TransferStatus.RECEIVED ? 'Transfer already accepted' : 'Transfer is not in transit');
     }
     if (!this.access.canAccept(user, t)) {
-      throw new ForbiddenException('Only the receiving location can accept this transfer (the sender, creator or dispatcher cannot).');
+      throw new ForbiddenException(
+        'Only the receiving location can accept this transfer (the sender, creator or dispatcher cannot).',
+      );
     }
 
     await this.tx(async (tx) => {
       const claimed = await tx.plantTransfer.updateMany({
-        where: { id, status: { in: [TransferStatus.IN_TRANSIT, TransferStatus.DISPATCHED] }, receivedDate: null },
-        data: { status: TransferStatus.RECEIVED, receivedDate: new Date(), receivedById: user.sub },
+        where: {
+          id,
+          status: {
+            in: [TransferStatus.IN_TRANSIT, TransferStatus.DISPATCHED],
+          },
+          receivedDate: null,
+        },
+        data: {
+          status: TransferStatus.RECEIVED,
+          receivedDate: new Date(),
+          receivedById: user.sub,
+        },
       });
-      if (claimed.count !== 1) throw new BadRequestException('Transfer already accepted');
+      if (claimed.count !== 1)
+        throw new BadRequestException('Transfer already accepted');
 
       // Clear in-transit, then add to the destination category.
       await this.ledger.postTxn(tx, {
@@ -3555,7 +3887,10 @@ export class ProductionService {
         });
       }
       if (t.stockCategory === StockCategory.SAMPLE_REJECTED) {
-        const fresh = await tx.plantTransfer.findUnique({ where: { id }, select: { productionRunId: true } });
+        const fresh = await tx.plantTransfer.findUnique({
+          where: { id },
+          select: { productionRunId: true },
+        });
         await tx.sampleRejectedLot.create({
           data: {
             lotNumber: `${t.transferNumber}-DST`,
@@ -3595,7 +3930,10 @@ export class ProductionService {
             createdById: user.sub,
           },
         });
-        await tx.plantTransfer.update({ where: { id }, data: { linkedInwardId: inward.id } });
+        await tx.plantTransfer.update({
+          where: { id },
+          data: { linkedInwardId: inward.id },
+        });
       }
     });
 
@@ -3609,7 +3947,12 @@ export class ProductionService {
 
     return this.prisma.plantTransfer.findUnique({
       where: { id },
-      include: { sourceLocation: true, destLocation: true, product: true, receivedBy: { select: { id: true, name: true } } },
+      include: {
+        sourceLocation: true,
+        destLocation: true,
+        product: true,
+        receivedBy: { select: { id: true, name: true } },
+      },
     });
   }
 
@@ -3630,7 +3973,8 @@ export class ProductionService {
       byCategory[b.stockCategory] = (byCategory[b.stockCategory] || 0) + b.quantityKg;
       // In-transit stock is not available at any location until accepted (RF-06).
       if (b.stockCategory !== StockCategory.STOCK_IN_TRANSIT) {
-        byLocation[b.location.name] = (byLocation[b.location.name] || 0) + b.quantityKg;
+        byLocation[b.location.name] =
+          (byLocation[b.location.name] || 0) + b.quantityKg;
       }
       if (b.stockCategory === StockCategory.RAW_MATERIAL) {
         const key = b.productId;
@@ -3658,7 +4002,9 @@ export class ProductionService {
 
     const transfers = await this.prisma.plantTransfer.groupBy({
       by: ['status'],
-      where: loc ? { OR: [{ sourceLocationId: loc }, { destLocationId: loc }] } : {},
+      where: loc
+        ? { OR: [{ sourceLocationId: loc }, { destLocationId: loc }] }
+        : {},
       _count: { _all: true },
     });
 
@@ -3735,7 +4081,13 @@ export class ProductionService {
     }
 
     const activeRuns = await this.prisma.productionRun.count({
-      where: { deletedAt: null, status: { notIn: [ProductionRunStatus.COMPLETED, ProductionRunStatus.CANCELLED] }, ...atPlant },
+      where: {
+        deletedAt: null,
+        status: {
+          notIn: [ProductionRunStatus.COMPLETED, ProductionRunStatus.CANCELLED],
+        },
+        ...atPlant,
+      },
     });
 
     const completedToday = await this.prisma.productionRun.findMany({
@@ -3788,7 +4140,12 @@ export class ProductionService {
 
     // Section 17 & 18: Dashboard KPIs & Aging tracking
     const activeProductionRuns = await this.prisma.productionRun.findMany({
-      where: { status: { notIn: [ProductionRunStatus.COMPLETED, ProductionRunStatus.CANCELLED] }, ...atPlant },
+      where: {
+        status: {
+          notIn: [ProductionRunStatus.COMPLETED, ProductionRunStatus.CANCELLED],
+        },
+        ...atPlant,
+      },
       select: { totalInputKg: true, plantId: true },
     });
     const materialCurrentlyInProductionKg = Math.round(

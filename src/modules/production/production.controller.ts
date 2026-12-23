@@ -1,4 +1,14 @@
-import { Body, Controller, ForbiddenException, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  ForbiddenException,
+  Get,
+  Param,
+  Patch,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -134,12 +144,18 @@ export class ProductionController {
     @Query('stockCategory') stockCategory: string | undefined,
     @CurrentUser() user: JwtPayload,
   ) {
-    return this.production.getBalances({ locationId, productId, stockCategory }, user);
+    return this.production.getBalances(
+      { locationId, productId, stockCategory },
+      user,
+    );
   }
 
   @Roles(...READ_ROLES)
   @Get('inventory/by-product')
-  inventoryByProduct(@Query('locationId') locationId: string | undefined, @CurrentUser() user: JwtPayload) {
+  inventoryByProduct(
+    @Query('locationId') locationId: string | undefined,
+    @CurrentUser() user: JwtPayload,
+  ) {
     return this.production.getInventoryByProduct(locationId, user);
   }
 
@@ -167,7 +183,14 @@ export class ProductionController {
     @Query('take') take: string | undefined,
     @CurrentUser() user: JwtPayload,
   ) {
-    return this.production.getLedger({ productId, locationId, take: take ? parseInt(take, 10) || undefined : undefined }, user);
+    return this.production.getLedger(
+      {
+        productId,
+        locationId,
+        take: take ? parseInt(take, 10) || undefined : undefined,
+      },
+      user,
+    );
   }
 
   @Roles(...READ_ROLES)
@@ -216,7 +239,10 @@ export class ProductionController {
 
   @Roles(...READ_ROLES)
   @Get('runs')
-  listRuns(@Query('includeDeleted') includeDeleted: string | undefined, @CurrentUser() user: JwtPayload) {
+  listRuns(
+    @Query('includeDeleted') includeDeleted: string | undefined,
+    @CurrentUser() user: JwtPayload,
+  ) {
     return this.production.listRuns(includeDeleted === 'true', user);
   }
 
@@ -286,7 +312,11 @@ export class ProductionController {
 
   @Roles(...PRODUCTION_OPS)
   @Post('runs/:id/roasting')
-  submitRoasting(@Param('id') id: string, @Body() dto: RoastingResultDto, @CurrentUser() user: JwtPayload) {
+  submitRoasting(
+    @Param('id') id: string,
+    @Body() dto: RoastingResultDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
     return this.production.submitRoasting(id, dto, user);
   }
 
@@ -313,7 +343,11 @@ export class ProductionController {
     @Query('locationId') locationId: string | undefined,
     @CurrentUser() user: JwtPayload,
   ) {
-    return this.production.getProcessedStockForFulfilment(productId, locationId, user);
+    return this.production.getProcessedStockForFulfilment(
+      productId,
+      locationId,
+      user,
+    );
   }
 
   @Roles(...READ_ROLES)
@@ -489,7 +523,10 @@ export class ProductionController {
     @CurrentUser() user: JwtPayload,
   ) {
     // 22.12.26 RF-01: the production audit trail spans every plant; plant-restricted users may not read it.
-    if (this.access.isRestricted(user)) throw new ForbiddenException('The production audit log is not available for plant-restricted accounts.');
+    if (this.access.isRestricted(user))
+      throw new ForbiddenException(
+        'The production audit log is not available for plant-restricted accounts.',
+      );
     return this.production.listAudit({ module, recordNumber });
   }
 }

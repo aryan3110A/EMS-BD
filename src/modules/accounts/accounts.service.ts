@@ -77,9 +77,14 @@ export class AccountsService {
   }
 
   /** A plant-restricted account must have a production unit, otherwise it could see nothing. */
-  private checkScope(scope: string | undefined | null, productionUnitId: string | undefined | null) {
+  private checkScope(
+    scope: string | undefined | null,
+    productionUnitId: string | undefined | null,
+  ) {
     if (scope === 'OWN_LOCATION' && !productionUnitId) {
-      throw new BadRequestException('Select a production unit before restricting the account to its own location');
+      throw new BadRequestException(
+        'Select a production unit before restricting the account to its own location',
+      );
     }
   }
 
@@ -130,10 +135,13 @@ export class AccountsService {
       if (dto[k] !== undefined) data[k] = typeof dto[k] === 'string' ? (dto[k] as string).trim() || null : dto[k];
     }
     if (dto.canDeleteProduction !== undefined) data.canDeleteProduction = dto.canDeleteProduction;
-    if (dto.inventoryScope !== undefined) data.inventoryScope = dto.inventoryScope;
+    if (dto.inventoryScope !== undefined)
+      data.inventoryScope = dto.inventoryScope;
     this.checkScope(
       (data.inventoryScope as string | undefined) ?? user.inventoryScope,
-      'productionUnitId' in data ? (data.productionUnitId as string | null) : user.productionUnitId,
+      'productionUnitId' in data
+        ? (data.productionUnitId as string | null)
+        : user.productionUnitId,
     );
     if (!Object.keys(data).length) return user;
     const updated = await this.prisma.user.update({ where: { id }, data, select: PUBLIC_SELECT });

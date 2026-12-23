@@ -64,7 +64,10 @@ export class AuthService {
   }
 
   /** 22.12.26 RF-01/02: home location + inventory scope, same rules as JwtStrategy.validate */
-  private async locationInfo(user: { productionUnitId: string | null; inventoryScope: string }) {
+  private async locationInfo(user: {
+    productionUnitId: string | null;
+    inventoryScope: string;
+  }) {
     const home = user.productionUnitId
       ? await this.prisma.inventoryLocation.findUnique({
           where: { id: user.productionUnitId },
@@ -75,7 +78,8 @@ export class AuthService {
       homeLocationId: home?.id ?? null,
       homeLocationCode: home?.code ?? null,
       homeLocationName: home?.name ?? null,
-      inventoryScope: home && user.inventoryScope === 'OWN_LOCATION' ? 'OWN_LOCATION' : 'ALL',
+      inventoryScope:
+        home && user.inventoryScope === 'OWN_LOCATION' ? 'OWN_LOCATION' : 'ALL',
     };
   }
 }

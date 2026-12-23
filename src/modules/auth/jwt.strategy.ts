@@ -58,7 +58,8 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       homeLocationName: home?.name,
       // OWN_LOCATION without a valid home location would lock the user out of everything;
       // treat it as ALL (an admin must assign the location first).
-      inventoryScope: home && user.inventoryScope === 'OWN_LOCATION' ? 'OWN_LOCATION' : 'ALL',
+      inventoryScope:
+        home && user.inventoryScope === 'OWN_LOCATION' ? 'OWN_LOCATION' : 'ALL',
     };
   }
 }
