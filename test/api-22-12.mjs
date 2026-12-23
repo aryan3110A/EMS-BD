@@ -404,6 +404,150 @@ section('rf11', async () => {
   check('Bhramanwada RNSS finished stock reduced to 2,000', b3.processedKg === 2000, b3);
 });
 
+section('rf09', async () => {
+  console.log('\nRF-09 — roasting production (scenarios A–D)');
+  const { owner, bhr, nedra, loc } = ctx;
+  const B = loc.BHRAMANWADA;
+  const today = new Date().toISOString().slice(0, 10);
+  const prods = (await call(owner.token, 'GET', '/masters/products')).data;
+  const P = Object.fromEntries(prods.map((p) => [p.code, p]));
+  const wtC = (await call(owner.token, 'GET', '/production/masters/wastage-types?stage=CLEANING')).data[0];
+  const wtH = (await call(owner.token, 'GET', '/production/masters/wastage-types?stage=HULLING')).data[0];
+  const bal = async (code, cat, l = B) =>
+    ((await call(owner.token, 'GET', `/production/inventory/balances?stockCategory=${cat}&productId=${P[code].id}&locationId=${l}`)).data[0] || {}).quantityKg || 0;
+  const lotsOf = async (code, l = B) =>
+    (await call(owner.token, 'GET', '/production/processed-lots')).data.filter((x) => x.productId === P[code].id && x.plantId === l);
+  const lotSum = async (code, l = B) => (await lotsOf(code, l)).reduce((s, x) => s + x.availableKg, 0);
+  const start = (token, body) => call(token, 'POST', '/production/runs', { plantId: B, unit: 'KG', startDate: today, stockCategory: 'NORMAL_RAW_MATERIAL', ...body });
+  const clean = (id, out, waste) => call(bhr.token, 'POST', `/production/runs/${id}/cleaning`, { actualCleanedOutputKg: out, lines: waste ? [{ wastageTypeId: wtC.id, quantity: waste, unit: 'KG' }] : [] });
+  const stage2 = (id, out, waste) => call(bhr.token, 'POST', `/production/runs/${id}/hulling`, { actualProcessedOutputKg: out, lines: waste ? [{ wastageTypeId: wtH.id, quantity: waste, unit: 'KG' }] : [] });
+  const roast = (token, id, out) => call(token, 'POST', `/production/runs/${id}/roasting`, { actualRoastedOutputKg: out });
+  const finalise = (id) => call(bhr.token, 'POST', `/production/runs/${id}/finalise`, {});
+  const detail = async (id) => (await call(owner.token, 'GET', `/production/runs/${id}`)).data;
+
+  // ── Negative: stages cannot be skipped / wrong inputs
+  const neg = [
+    ['Roasting-only on raw NSS refused (cannot skip cleaning + sortex)', { productId: P.NSS.id, processType: 'ROASTING', quantity: 10 }],
+    ['Roasting-only on raw HSS refused (not sortexed)', { productId: P.HSS.id, processType: 'ROASTING', quantity: 10 }],
+    ['Cleaning + Sortex + Roasting on HSS refused (needs raw NSS)', { productId: P.HSS.id, processType: 'CLEANING_SORTEX_ROASTING', quantity: 10 }],
+    ['Sortex + Roasting on raw NSS refused (needs cleaned NSS or HSS)', { productId: P.NSS.id, processType: 'SORTEX_ROASTING', quantity: 10 }],
+    ['Roasted product (RNSS) cannot be a production input', { productId: P.RNSS.id, processType: 'CLEANING', quantity: 10 }],
+  ];
+  for (const [name, body] of neg) {
+    const r = await start(bhr.token, body);
+    check(name, r.status === 400, [r.status, r.data?.message]);
+  }
+
+  const wipC0 = await bal('NSS', 'WIP_CLEANING');
+  const wipH0 = await bal('NSS', 'WIP_HULLING');
+  const nssRaw0 = await bal('NSS', 'RAW_MATERIAL');
+  const hssRaw0 = await bal('HSS', 'RAW_MATERIAL');
+  const hssLots0 = await lotSum('HSS');
+  const nssSortexLots0 = await lotSum('NSS-SORTEXED');
+  const rnss0 = await lotSum('RNSS');
+  const rhss0 = await lotSum('RHSS');
+
+  // ── Scenario A: raw NSS → Cleaning + Sortex + Roasting → RNSS
+  const a = await start(bhr.token, { productId: P.NSS.id, processType: 'CLEANING_SORTEX_ROASTING', quantity: 1000 });
+  check('A: run started (raw NSS, Cleaning + Sortex + Roasting)', a.status === 201, a.data?.message);
+  check('A: raw NSS deducted 1,000', Math.abs((await bal('NSS', 'RAW_MATERIAL')) - (nssRaw0 - 1000)) < 0.001);
+  const fa0 = await finalise(a.data.id);
+  check('A: cannot finalise before the stages are done', fa0.status === 400);
+  check('A: cleaning', (await clean(a.data.id, 980, 20)).status < 300);
+  check('A: stage 2 (sortex)', (await stage2(a.data.id, 950, 30)).status < 300);
+  let d = await detail(a.data.id);
+  check('A: status ROASTING IN PROGRESS, roasting input = sortex output (950)', d.status === 'ROASTING_IN_PROGRESS' && d.roastingInputKg === 950, { s: d.status, r: d.roastingInputKg });
+  check('A: intermediate NSS – Sortexed NOT added to stock', Math.abs((await lotSum('NSS-SORTEXED')) - nssSortexLots0) < 0.001);
+  check('A: finalise refused before roasting', (await finalise(a.data.id)).status === 400);
+  check('A: roasting output above input refused', (await roast(bhr.token, a.data.id, 951)).status === 400);
+  check('A: Nedra cannot submit roasting on a Bhramanwada run → 403', (await roast(nedra.token, a.data.id, 900)).status === 403);
+  const [ra1, ra2] = await Promise.all([roast(bhr.token, a.data.id, 900), roast(bhr.token, a.data.id, 900)]);
+  check('A: double roasting submit → exactly one accepted', [ra1, ra2].filter((r) => r.status < 300).length === 1, [ra1.status, ra2.status]);
+  d = await detail(a.data.id);
+  check('A: loss = input − output = 50 (entered output, no fixed %)', d.roastingLossKg === 50 && d.summary.stage3.lossKg === 50, d.roastingLossKg);
+  const fa = await finalise(a.data.id);
+  check('A: finalised', fa.status < 300, fa.data?.message);
+  check('A: RNSS +900 finished stock at Bhramanwada', Math.abs((await lotSum('RNSS')) - (rnss0 + 900)) < 0.001);
+  d = await detail(a.data.id);
+  check('A: summary stage 3 = Roasting 950 → 900 RNSS', d.summary.stage3.inputKg === 950 && d.summary.stage3.outputKg === 900 && /Roasted Natural/.test(d.summary.final.finalProduct), d.summary.stage3);
+  check('A: WIP back to baseline (no WIP left behind)', Math.abs((await bal('NSS', 'WIP_CLEANING')) - wipC0) < 0.001 && Math.abs((await bal('NSS', 'WIP_HULLING')) - wipH0) < 0.001, {
+    c: await bal('NSS', 'WIP_CLEANING'), h: await bal('NSS', 'WIP_HULLING'), wipC0, wipH0,
+  });
+
+  // ── Scenario B: raw NSS → Cleaning + Hulling + Sortex + Roasting → RHSS (no HSS in stock)
+  const b = await start(bhr.token, { productId: P.NSS.id, processType: 'CLEANING_HULLING_SORTEX_ROASTING', quantity: 1000 });
+  check('B: run started', b.status === 201, b.data?.message);
+  await clean(b.data.id, 990, 10);
+  await stage2(b.data.id, 700, 290);
+  d = await detail(b.data.id);
+  check('B: intermediate HSS shown as not stocked', /not added to stock/.test(d.summary.stage2.outputProduct) && /Hulled/.test(d.summary.stage2.outputProduct), d.summary.stage2.outputProduct);
+  check('B: HSS stock unchanged after hulling (no intermediate HSS)', Math.abs((await lotSum('HSS')) - hssLots0) < 0.001 && Math.abs((await bal('HSS', 'RAW_MATERIAL')) - hssRaw0) < 0.001);
+  await roast(bhr.token, b.data.id, 680);
+  check('B: finalised', (await finalise(b.data.id)).status < 300);
+  check('B: RHSS +680; HSS still unchanged', Math.abs((await lotSum('RHSS')) - (rhss0 + 680)) < 0.001 && Math.abs((await lotSum('HSS')) - hssLots0) < 0.001);
+
+  // ── Scenario C: existing (raw/purchased) HSS → Sortex + Roasting → RHSS
+  const c = await start(bhr.token, { productId: P.HSS.id, processType: 'SORTEX_ROASTING', quantity: 500 });
+  check('C: run started (HSS, Sortex + Roasting)', c.status === 201, c.data?.message);
+  d = await detail(c.data.id);
+  check('C: cleaning stage skipped (Stage 2 in progress)', d.status === 'HULLING_IN_PROGRESS' && d.summary.stage1.performed === false, d.status);
+  check('C: cleaning submit refused', (await clean(c.data.id, 500, 0)).status === 400);
+  check('C: back-to-stage-1 refused (no cleaning stage)', (await call(bhr.token, 'POST', `/production/runs/${c.data.id}/back-to-stage-1`, { reason: 't' })).status === 400);
+  await stage2(c.data.id, 480, 20);
+  await roast(bhr.token, c.data.id, 470);
+  check('C: finalised', (await finalise(c.data.id)).status < 300);
+  check('C: RHSS +470 (total +1,150)', Math.abs((await lotSum('RHSS')) - (rhss0 + 1150)) < 0.001);
+  check('C: HSS raw deducted 500', Math.abs((await bal('HSS', 'RAW_MATERIAL')) - (hssRaw0 - 500)) < 0.001);
+
+  // ── Scenario D1: NSS already cleaned + sortexed → Roasting → RNSS
+  const s1 = await start(bhr.token, { productId: P.NSS.id, processType: 'SORTEX', quantity: 600 });
+  await clean(s1.data.id, 600, 0);
+  await stage2(s1.data.id, 590, 10);
+  await finalise(s1.data.id);
+  const sortexLot = (await lotsOf('NSS-SORTEXED')).find((l) => l.productionRunId === s1.data.id);
+  check('D1 fixture: NSS – Sortexed lot of 590 kg', sortexLot && sortexLot.availableKg === 590, sortexLot);
+  const d1 = await start(bhr.token, { productId: P['NSS-SORTEXED'].id, processType: 'ROASTING', stockCategory: 'EXISTING_PROCESSED_STOCK', processedLotId: sortexLot.id, quantity: 300 });
+  check('D1: Roasting-only run started from the sortexed lot', d1.status === 201, d1.data?.message);
+  d = await detail(d1.data.id);
+  check('D1: goes straight to Stage 3 (stages 1–2 not performed)', d.status === 'ROASTING_IN_PROGRESS' && d.roastingInputKg === 300 && !d.summary.stage1.performed && !d.summary.stage2.performed, d.status);
+  check('D1: stage 2 submit refused', (await stage2(d1.data.id, 300, 0)).status === 400);
+  await roast(bhr.token, d1.data.id, 290);
+  check('D1: finalised', (await finalise(d1.data.id)).status < 300);
+  check('D1: RNSS +290; sortexed lot 590 → 290', Math.abs((await lotSum('RNSS')) - (rnss0 + 1190)) < 0.001 && (await lotsOf('NSS-SORTEXED')).find((l) => l.id === sortexLot.id).availableKg === 290);
+
+  // ── Scenario D2: sortexed (processed) HSS lot → Roasting → RHSS
+  const s2 = await start(bhr.token, { productId: P.HSS.id, processType: 'SORTEX', quantity: 400 });
+  await clean(s2.data.id, 400, 0);
+  await stage2(s2.data.id, 390, 10);
+  await finalise(s2.data.id);
+  const hssLot = (await lotsOf('HSS')).find((l) => l.productionRunId === s2.data.id);
+  check('D2 fixture: processed HSS lot 390 kg', hssLot && hssLot.availableKg === 390, hssLot);
+  const nedraTry = await start(nedra.token, { plantId: loc.NEDRA, productId: P.HSS.id, processType: 'ROASTING', stockCategory: 'EXISTING_PROCESSED_STOCK', processedLotId: hssLot.id, quantity: 10 });
+  check('plant rule: Nedra cannot roast a Bhramanwada lot', nedraTry.status === 400 || nedraTry.status === 403, nedraTry.status);
+  const d2 = await start(bhr.token, { productId: P.HSS.id, processType: 'ROASTING', stockCategory: 'EXISTING_PROCESSED_STOCK', processedLotId: hssLot.id, quantity: 200 });
+  check('D2: Roasting-only run from processed HSS', d2.status === 201, d2.data?.message);
+  await roast(bhr.token, d2.data.id, 195);
+  check('D2: finalised', (await finalise(d2.data.id)).status < 300);
+  check('D2: RHSS +195 (total +1,345)', Math.abs((await lotSum('RHSS')) - (rhss0 + 1345)) < 0.001);
+
+  // ── NSS – Cleaned → Sortex + Roasting (allowed), then delete the unfinished run → stock restored
+  const cl = await start(bhr.token, { productId: P.NSS.id, processType: 'CLEANING', quantity: 300 });
+  await clean(cl.data.id, 300, 0);
+  await finalise(cl.data.id);
+  const cleanedLot = (await lotsOf('NSS-CLEANED')).find((l) => l.productionRunId === cl.data.id);
+  const sr = await start(bhr.token, { productId: P['NSS-CLEANED'].id, processType: 'SORTEX_ROASTING', stockCategory: 'EXISTING_PROCESSED_STOCK', processedLotId: cleanedLot.id, quantity: 300 });
+  check('NSS – Cleaned → Sortex + Roasting allowed', sr.status === 201, sr.data?.message);
+  const del = await call(owner.token, 'POST', `/production/runs/${sr.data.id}/delete`, { reason: 'test reversal' });
+  check('deleting the unfinished roasting run restores the cleaned lot (300)', del.status < 300 && (await lotsOf('NSS-CLEANED')).find((l) => l.id === cleanedLot.id).availableKg === 300, del.data?.message);
+  check('WIP for NSS-CLEANED back to 0 after delete', (await bal('NSS-CLEANED', 'WIP_HULLING')) < 0.001 && (await bal('NSS-CLEANED', 'WIP_CLEANING')) < 0.001);
+  // Processed balance equals lot totals for roasted products
+  for (const code of ['RNSS', 'RHSS', 'HSS', 'NSS-SORTEXED', 'NSS-CLEANED']) {
+    const bl = await bal(code, 'PROCESSED_AVAILABLE');
+    const ls = await lotSum(code);
+    check(`${code}: processed balance (${bl}) = lot total (${ls})`, Math.abs(bl - ls) < 0.001);
+  }
+});
+
 section('conc', async () => {
   console.log('\nRF-06 foundation — atomic stock updates under concurrency');
   const { nedra, loc } = ctx;

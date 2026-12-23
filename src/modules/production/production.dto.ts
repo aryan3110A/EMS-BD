@@ -683,3 +683,14 @@ export class CreateTransferDto {
   @IsString()
   remarks?: string;
 }
+
+/** 22.12.26 RF-09: Stage 3 (roasting) result — loss = input − actual roasted output */
+export class RoastingResultDto {
+  @IsNumber()
+  @Min(0)
+  actualRoastedOutputKg: number;
+
+  @IsOptional()
+  @IsString()
+  remarks?: string;
+}

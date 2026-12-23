@@ -25,6 +25,9 @@ import {
   WastageDisposition,
   WastageLotStatus,
   WastageStage,
+  isRoastingProcess,
+  skipsCleaningStage,
+  skipsStage2,
   toKg,
 } from '../../common/constants/production.constants';
 import { NotificationService } from '../../common/services/notification.service';
@@ -44,6 +47,7 @@ import {
   FulfilmentAllocateDto,
   HullingResultDto,
   InwardQueryDto,
+  RoastingResultDto,
   UpdateInwardDto,
   MergeWastageDto,
   SampleResultDto,
@@ -114,8 +118,53 @@ export class ProductionService {
    *  - every other product / process: unchanged, processed stock
    * Natural Sesame is never auto-converted to Hulled Sesame without Hulling + Sortex.
    */
+  /** 22.12.26 RF-09: finished product of a roasting process. */
+  private static roastedOutputCode(processType: string, input?: { code: string; name: string } | null): 'RNSS' | 'RHSS' {
+    if (processType === ProcessType.CLEANING_SORTEX_ROASTING) return 'RNSS';
+    if (processType === ProcessType.CLEANING_HULLING_SORTEX_ROASTING) return 'RHSS';
+    return ProductionService.nssFamily(input) ? 'RNSS' : 'RHSS';
+  }
+
+  /**
+   * RF-09: which inputs each roasting process accepts — stages can never be skipped.
+   *  - Cleaning + Sortex + Roasting / Cleaning + Hulling + Sortex + Roasting: raw Natural Sesame only
+   *  - Sortex + Roasting: Hulled Sesame (raw / purchased or processed) or Natural Sesame – Cleaned
+   *  - Roasting: Natural Sesame – Sortexed, or processed (= sortexed) Hulled Sesame lot
+   */
+  private static assertRoastingInput(processType: string, product: { code: string; name: string }, stockCategory: string) {
+    const fam = ProductionService.nssFamily(product);
+    const hss = ProductionService.isHulledSesame(product);
+    const raw = stockCategory === InputStockCategory.NORMAL_RAW_MATERIAL;
+    const processed = stockCategory === InputStockCategory.EXISTING_PROCESSED_STOCK;
+    if (!raw && !processed) throw new BadRequestException('Roasting runs take raw material or existing processed stock only');
+    const ok =
+      processType === ProcessType.CLEANING_SORTEX_ROASTING || processType === ProcessType.CLEANING_HULLING_SORTEX_ROASTING
+        ? !!fam && fam.form === 'RAW' && raw
+        : processType === ProcessType.SORTEX_ROASTING
+          ? hss || (!!fam && fam.form === 'CLEANED')
+          : processType === ProcessType.ROASTING
+            ? (!!fam && fam.form === 'SORTEXED') || (hss && processed)
+            : false;
+    if (!ok) {
+      const why: Record<string, string> = {
+        [ProcessType.CLEANING_SORTEX_ROASTING]: 'Cleaning + Sortex + Roasting needs raw Natural Sesame Seeds.',
+        [ProcessType.CLEANING_HULLING_SORTEX_ROASTING]: 'Cleaning + Hulling + Sortex + Roasting needs raw Natural Sesame Seeds.',
+        [ProcessType.SORTEX_ROASTING]: 'Sortex + Roasting needs Hulled Sesame Seeds or Natural Sesame Seeds – Cleaned.',
+        [ProcessType.ROASTING]:
+          'Roasting only is allowed only for material that is already cleaned and sortexed (Natural Sesame Seeds – Sortexed or a processed Hulled Sesame lot). Stages cannot be skipped.',
+      };
+      throw new BadRequestException(why[processType] || 'This input is not allowed for the selected process');
+    }
+  }
+
   private async classifyOutput(run: { productId: string; processType: string }) {
     const input = await this.prisma.product.findUnique({ where: { id: run.productId } });
+    if (isRoastingProcess(run.processType)) {
+      const code = ProductionService.roastedOutputCode(run.processType, input);
+      const out = await this.prisma.product.findFirst({ where: { code, isActive: true } });
+      if (!out) throw new BadRequestException(`Product ${code} is missing from the product master`);
+      return { productId: out.id, productName: out.name, category: StockCategory.PROCESSED_AVAILABLE, note: null as string | null };
+    }
     const hullingSortex = run.processType === ProcessType.HULLING_SORTEX || run.processType === ProcessType.FULL_PROCESS;
     const fam = ProductionService.nssFamily(input);
     if (fam) {
@@ -826,22 +875,38 @@ export class ProductionService {
     }
     const cleaningOnly = run.processType === ProcessType.CLEANING;
     const fam = ProductionService.nssFamily(run.product);
-    const stage1Performed = !!run.cleaningFinalizedAt;
+    const roasting = isRoastingProcess(run.processType);
+    const noCleaning = skipsCleaningStage(run.processType);
+    const noStage2 = skipsStage2(run.processType);
+    const stage1Performed = !!run.cleaningFinalizedAt && !noCleaning;
     const stage1Out = cleaningOnly ? run.netOutputKg || 0 : run.hullingInputKg || 0;
     const stage1Product = fam ? run.product.name.replace(/\s*–\s*(Cleaned|Sortexed)$/i, '') + ' – Cleaned' : run.product.name;
-    const stage2Performed = !cleaningOnly && !!run.hullingFinalizedAt;
+    const stage2Performed = !cleaningOnly && !noStage2 && !!run.hullingFinalizedAt;
     const round = (n: number) => Math.round(n * 1000) / 1000;
-    const processLabel = run.processType === ProcessType.SORTEX ? 'Sortex' : run.processType === ProcessType.CLEANING ? 'Cleaning' : 'Cleaning + Hulling + Sortex'; // RF-13 label only
+    const hullingStage = run.processType === ProcessType.CLEANING_HULLING_SORTEX_ROASTING;
+    const processLabel = roasting
+      ? hullingStage
+        ? 'Hulling + Sortex'
+        : 'Sortex'
+      : run.processType === ProcessType.SORTEX
+        ? 'Sortex'
+        : run.processType === ProcessType.CLEANING
+          ? 'Cleaning'
+          : 'Cleaning + Hulling + Sortex'; // RF-13 label only
     const net = run.netOutputKg || 0;
-    const finalKg = cleaningOnly ? (stage1Performed ? net : 0) : stage2Performed ? net : 0;
+    // Stage 2 output: for roasting runs it is the (intermediate, never stocked) roasting input.
+    const stage2Out = roasting ? run.roastingInputKg || 0 : net;
+    const roastingDone = roasting && !!run.roastingFinalizedAt;
+    const finalKg = roasting ? (roastingDone ? net : 0) : cleaningOnly ? (stage1Performed ? net : 0) : stage2Performed ? net : 0;
     const lots = await this.prisma.processedOutputLot.aggregate({ where: { productionRunId: id, status: 'AVAILABLE' }, _sum: { availableKg: true } });
     const outputIsFinal = out?.category === StockCategory.PROCESSED_AVAILABLE;
+    const intermediate = hullingStage ? 'Hulled Sesame Seeds' : fam ? `${fam.base === 'NSS2' ? 'Natural Sesame Seeds – Type 2' : 'Natural Sesame Seeds'} – Sortexed` : run.product.name;
     const summary = {
       stage1: {
         performed: stage1Performed,
         inputProduct: run.product.name,
-        inputKg: run.totalInputKg,
-        processType: 'Cleaning',
+        inputKg: noCleaning ? 0 : run.totalInputKg,
+        processType: noCleaning ? 'Not Performed (input already cleaned)' : 'Cleaning',
         outputProduct: stage1Product,
         outputKg: stage1Performed ? stage1Out : 0,
         lossKg: stage1Performed ? round(run.totalInputKg - stage1Out) : 0,
@@ -849,14 +914,27 @@ export class ProductionService {
       },
       stage2: {
         performed: stage2Performed,
-        inputProduct: stage1Product,
+        inputProduct: noCleaning ? run.product.name : stage1Product,
         inputKg: stage2Performed ? run.hullingInputKg : 0,
-        processType: cleaningOnly ? 'Not Performed' : processLabel,
-        outputProduct: out?.productName ?? run.product.name,
-        outputKg: stage2Performed ? net : 0,
-        lossKg: stage2Performed ? round((run.hullingInputKg || 0) - net) : 0,
+        processType: cleaningOnly ? 'Not Performed' : noStage2 ? 'Not Performed (input already sortexed)' : processLabel,
+        outputProduct: roasting ? `${intermediate} (intermediate — not added to stock)` : out?.productName ?? run.product.name,
+        outputKg: stage2Performed ? stage2Out : 0,
+        lossKg: stage2Performed ? round((run.hullingInputKg || 0) - stage2Out) : 0,
         byProductsKg: run.hullingWastageKg || 0,
       },
+      ...(roasting
+        ? {
+            stage3: {
+              performed: roastingDone,
+              inputProduct: noStage2 ? run.product.name : intermediate,
+              inputKg: run.roastingInputKg || 0,
+              processType: 'Roasting',
+              outputProduct: out?.productName ?? '',
+              outputKg: roastingDone ? net : 0,
+              lossKg: roastingDone ? run.roastingLossKg || 0 : 0,
+            },
+          }
+        : {}),
       final: {
         rawConsumedKg: run.totalInputKg,
         finalProduct: out?.productName ?? run.product.name,
@@ -915,6 +993,13 @@ export class ProductionService {
     }
     const product = await this.prisma.product.findUnique({ where: { id: dto.productId } });
     if (!product?.isActive) throw new BadRequestException('Product not found or inactive');
+    // 22.12.26 RF-09/10: roasted products are finished goods; roasting inputs are validated per process.
+    if (ProductionService.isRoasted(product)) {
+      throw new BadRequestException('Roasted products are finished goods and cannot be processed further.');
+    }
+    if (isRoastingProcess(dto.processType)) {
+      ProductionService.assertRoastingInput(dto.processType, product, dto.stockCategory);
+    }
 
     // Section 5.3 & 20.E: Hulling + Sortex must only be available for Natural Sesame Seeds.
     if (isHullingSortex) {
@@ -968,6 +1053,11 @@ export class ProductionService {
       productionSource = ProductionSource.JOB_WORK;
     }
 
+    // RF-09: skipped stages (input already cleaned / sortexed) go straight to Stage 2 / Stage 3 WIP.
+    const noCleaning = skipsCleaningStage(dto.processType);
+    const noStage2 = skipsStage2(dto.processType);
+    const issueTo = noCleaning ? StockCategory.WIP_HULLING : StockCategory.WIP_CLEANING;
+    const startedAt = new Date(dto.startDate);
     let productionNumber = '';
     const run = await this.tx(async (tx) => {
       productionNumber = await this.nextNumber('PR', 'run', tx);
@@ -977,7 +1067,13 @@ export class ProductionService {
           plantId: dto.plantId,
           processType: dto.processType,
           productId: dto.productId,
-          status: ProductionRunStatus.CLEANING_IN_PROGRESS,
+          status: noStage2
+            ? ProductionRunStatus.ROASTING_IN_PROGRESS
+            : noCleaning
+              ? ProductionRunStatus.HULLING_IN_PROGRESS
+              : ProductionRunStatus.CLEANING_IN_PROGRESS,
+          ...(noCleaning ? { cleaningFinalizedAt: startedAt, hullingInputKg: qtyKg } : {}),
+          ...(noStage2 ? { hullingFinalizedAt: startedAt, roastingInputKg: qtyKg } : {}),
           startDate: new Date(dto.startDate),
           totalInputKg: qtyKg,
           remarks: dto.remarks,
@@ -1019,7 +1115,7 @@ export class ProductionService {
           stockCategory: StockCategory.SAMPLE_REJECTED,
           locationId: dto.plantId,
           fromCategory: StockCategory.SAMPLE_REJECTED,
-          toCategory: StockCategory.WIP_CLEANING,
+          toCategory: issueTo,
           quantityOutKg: qtyKg,
           quantityInKg: qtyKg,
           referenceType: 'PRODUCTION_RUN',
@@ -1042,7 +1138,7 @@ export class ProductionService {
           stockCategory: StockCategory.WASTAGE_INVENTORY,
           locationId: dto.plantId,
           fromCategory: StockCategory.WASTAGE_INVENTORY,
-          toCategory: StockCategory.WIP_CLEANING,
+          toCategory: issueTo,
           quantityOutKg: qtyKg,
           quantityInKg: qtyKg,
           referenceType: 'PRODUCTION_RUN',
@@ -1057,7 +1153,7 @@ export class ProductionService {
           stockCategory: StockCategory.PROCESSED_AVAILABLE,
           locationId: dto.plantId,
           fromCategory: StockCategory.PROCESSED_AVAILABLE,
-          toCategory: StockCategory.WIP_CLEANING,
+          toCategory: issueTo,
           quantityOutKg: qtyKg,
           quantityInKg: qtyKg,
           referenceType: 'PRODUCTION_RUN',
@@ -1071,7 +1167,7 @@ export class ProductionService {
           stockCategory: StockCategory.RAW_MATERIAL,
           locationId: dto.plantId,
           fromCategory: StockCategory.RAW_MATERIAL,
-          toCategory: StockCategory.WIP_CLEANING,
+          toCategory: issueTo,
           quantityOutKg: qtyKg,
           quantityInKg: qtyKg,
           referenceType: 'PRODUCTION_RUN',
@@ -1108,6 +1204,7 @@ export class ProductionService {
     if (run.finalisedAt || run.status === ProductionRunStatus.COMPLETED || run.status === ProductionRunStatus.CANCELLED) {
       throw new BadRequestException('Finalised production cannot return to Stage 1. Use an authorised correction.');
     }
+    if (skipsCleaningStage(run.processType)) throw new BadRequestException('This process has no cleaning stage to return to');
     if (!run.cleaningFinalizedAt) throw new BadRequestException('Stage 1 is not confirmed yet, so it is already editable');
     const hullingQty = run.processType === ProcessType.CLEANING ? 0 : run.hullingInputKg || 0;
     const previous = {
@@ -1139,6 +1236,9 @@ export class ProductionService {
         data: {
           cleaningFinalizedAt: null,
           hullingFinalizedAt: null,
+          roastingFinalizedAt: null,
+          roastingInputKg: null,
+          roastingLossKg: null,
           wastageAlert: false,
           status: ProductionRunStatus.CLEANING_IN_PROGRESS,
         },
@@ -1450,6 +1550,7 @@ export class ProductionService {
   async submitCleaning(runId: string, dto: CleaningResultDto, user: JwtPayload) {
     await this.assertRunModifiable(runId, user);
     const run = await this.getRun(runId);
+    if (skipsCleaningStage(run.processType)) throw new BadRequestException('This process has no cleaning stage (input is already cleaned)');
     if (run.cleaningFinalizedAt) throw new BadRequestException('Cleaning already finalized');
     let totalWastage = 0;
     for (const line of dto.lines) {
@@ -1560,6 +1661,7 @@ export class ProductionService {
     if (run.processType === ProcessType.CLEANING) {
       throw new BadRequestException('Cleaning-only runs do not have a Stage 2');
     }
+    if (skipsStage2(run.processType)) throw new BadRequestException('Roasting-only runs do not have a Stage 2 (input is already sortexed)');
     if (!run.cleaningFinalizedAt) throw new BadRequestException('Complete cleaning before stage 2');
     if (run.hullingFinalizedAt) throw new BadRequestException('Stage 2 already finalized');
     let totalWastage = 0;
@@ -1636,15 +1738,19 @@ export class ProductionService {
         });
       }
       // Do NOT create processed lot yet — wait for finalise with Store/Discard
+      // RF-09: for roasting processes the Stage 2 output (e.g. HSS) is an intermediate: it stays
+      // in WIP as the roasting input and is never added to stock.
+      const roasting = isRoastingProcess(run.processType);
       await tx.productionRun.update({
         where: { id: runId },
         data: {
           hullingWastageKg: totalWastage,
           hullingWastagePct: pct,
-          netOutputKg: net,
-          wastageAlert: alert,
+          netOutputKg: roasting ? 0 : net,
+          ...(roasting ? { roastingInputKg: net } : {}),
+          wastageAlert: roasting ? false : alert,
           hullingFinalizedAt: new Date(),
-          status: ProductionRunStatus.AWAITING_FINALISATION,
+          status: roasting ? ProductionRunStatus.ROASTING_IN_PROGRESS : ProductionRunStatus.AWAITING_FINALISATION,
         },
       });
     });
@@ -1661,11 +1767,57 @@ export class ProductionService {
     return this.getRun(runId);
   }
 
+  /**
+   * 22.12.26 RF-09 Stage 3 — Roasting. Input = Stage 2 output (or the issued quantity for
+   * Roasting-only). The operator enters the actual roasted output; loss = input − output.
+   * No stock moves here; Finalise posts the roasted product and writes the loss off.
+   */
+  async submitRoasting(runId: string, dto: RoastingResultDto, user: JwtPayload) {
+    await this.assertRunModifiable(runId, user);
+    const run = await this.getRun(runId);
+    if (!isRoastingProcess(run.processType)) throw new BadRequestException('This run has no roasting stage');
+    if (run.deletedAt || run.finalisedAt || run.status === ProductionRunStatus.COMPLETED) {
+      throw new BadRequestException('Production is already finalised');
+    }
+    if (!run.cleaningFinalizedAt || !run.hullingFinalizedAt) throw new BadRequestException('Complete the previous stages before roasting');
+    if (run.roastingFinalizedAt) throw new BadRequestException('Roasting already submitted');
+    const input = Math.round((run.roastingInputKg || 0) * 1000) / 1000;
+    const out = Math.round(Number(dto.actualRoastedOutputKg) * 1000) / 1000;
+    if (!Number.isFinite(out) || out < 0) throw new BadRequestException('Actual roasted output cannot be negative');
+    if (out > input + 0.001) throw new BadRequestException(`Roasted output cannot exceed the roasting input (${input} KG)`);
+    const loss = Math.round((input - out) * 1000) / 1000;
+    const overallPct = run.totalInputKg > 0 ? ((run.totalInputKg - out) / run.totalInputKg) * 100 : 0;
+    const claimed = await this.prisma.productionRun.updateMany({
+      where: { id: runId, roastingFinalizedAt: null, finalisedAt: null },
+      data: {
+        netOutputKg: out,
+        roastingLossKg: loss,
+        roastingFinalizedAt: new Date(),
+        wastageAlert: overallPct > 15.0,
+        status: ProductionRunStatus.AWAITING_FINALISATION,
+      },
+    });
+    if (claimed.count !== 1) throw new BadRequestException('Roasting already submitted');
+    await this.audit.log({
+      module: 'PRODUCTION',
+      recordType: 'Roasting',
+      recordNumber: run.productionNumber,
+      action: 'ROASTING_SUBMITTED',
+      changedById: user.sub,
+      newValue: JSON.stringify({ inputKg: input, outputKg: out, lossKg: loss }),
+      reason: dto.remarks,
+    });
+    return this.getRun(runId);
+  }
+
   async finaliseProduction(runId: string, dto: FinaliseProductionDto, user: JwtPayload) {
     await this.assertRunModifiable(runId, user);
     const run = await this.getRun(runId);
     if (run.status === ProductionRunStatus.COMPLETED) {
       throw new BadRequestException('Production already finalised');
+    }
+    if (isRoastingProcess(run.processType) && !run.roastingFinalizedAt) {
+      throw new BadRequestException('Complete the roasting stage before finalisation');
     }
     if (run.processType === ProcessType.CLEANING) {
       if (!run.cleaningFinalizedAt) throw new BadRequestException('Complete cleaning before finalisation');
@@ -1844,6 +1996,21 @@ export class ProductionService {
             data: { disposition: action },
           });
         }
+      }
+
+      // RF-09: roasting loss leaves WIP (no wastage lot — loss figure only).
+      if (isRoastingProcess(run.processType) && (run.roastingLossKg || 0) > 0.001) {
+        await this.ledger.postTxn(tx, {
+          txnType: LedgerTxnType.ROASTING_LOSS,
+          productId: run.productId,
+          stockCategory: StockCategory.WIP_HULLING,
+          sourceLocationId: run.plantId,
+          quantityOutKg: run.roastingLossKg!,
+          referenceType: 'PRODUCTION_RUN',
+          referenceId: runId,
+          remarks: `${run.productionNumber}: roasting loss`,
+          createdById: user.sub,
+        });
       }
 
       let createdProcessedLot: any = null;

@@ -22,6 +22,7 @@ import {
   FulfilmentAllocateDto,
   HullingResultDto,
   InwardQueryDto,
+  RoastingResultDto,
   UpdateInwardDto,
   JobWorkInwardDto,
   JobWorkOutwardDto,
@@ -281,6 +282,12 @@ export class ProductionController {
   @Post('runs/:id/hulling')
   hulling(@Param('id') id: string, @Body() dto: HullingResultDto, @CurrentUser() user: JwtPayload) {
     return this.production.submitHulling(id, dto, user);
+  }
+
+  @Roles(...PRODUCTION_OPS)
+  @Post('runs/:id/roasting')
+  submitRoasting(@Param('id') id: string, @Body() dto: RoastingResultDto, @CurrentUser() user: JwtPayload) {
+    return this.production.submitRoasting(id, dto, user);
   }
 
   @Roles(...PRODUCTION_OPS)

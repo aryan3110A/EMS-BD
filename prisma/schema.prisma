@@ -859,6 +859,10 @@ model ProductionRun {
   wastageAlert         Boolean   @default(false)
   cleaningFinalizedAt  DateTime?
   hullingFinalizedAt   DateTime?
+  /// 22.12.26 RF-09 Stage 3 (roasting): input = Stage 2 output, loss = input − roasted output
+  roastingInputKg    Float?
+  roastingLossKg     Float?
+  roastingFinalizedAt DateTime?
   finalisedAt          DateTime?
   remarks              String?
   productionSource     String    @default("IN_HOUSE")
