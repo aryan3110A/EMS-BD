@@ -175,6 +175,38 @@ section('rf04', async () => {
   check('Owner consolidated log has more rows than Nedra log', ol.data.length > nl.data.length, { owner: ol.data.length, nedra: nl.data.length });
 });
 
+section('rf03', async () => {
+  console.log('\nRF-03 — Bhramanwada location tabs / consolidated view');
+  const { owner, bhr, nedra, loc } = ctx;
+  const sb = await call(bhr.token, 'GET', '/production/inventory/location-summary');
+  check('Bhramanwada operator gets location summary', sb.status === 200 && !sb.data.restricted, sb.status);
+  const codes = (sb.data.locations || []).map((l) => l.code);
+  check('tabs: Bhramanwada, Nedra, Godown in that order', codes.slice(0, 3).join(',') === 'BHRAMANWADA,NEDRA,INHOUSE', codes);
+  const tableTotal = async (token, l) => {
+    const r = await call(token, 'GET', `/production/inventory/by-product${l ? `?locationId=${l}` : ''}`);
+    return Math.round(r.data.reduce((s, p) => s + (p.totalKg || 0) + (p.allocatedKg || 0), 0) * 1000) / 1000;
+  };
+  for (const l of sb.data.locations) {
+    const t = await tableTotal(bhr.token, l.locationId);
+    check(`${l.code} tab total (${l.totalKg}) = product table total (${t})`, Math.abs(t - l.totalKg) < 0.01);
+  }
+  const all = await tableTotal(bhr.token);
+  check(`consolidated total (${sb.data.consolidated.totalKg}) = product table "All" (${all})`, Math.abs(all - sb.data.consolidated.totalKg) < 0.01);
+  const sum = sb.data.locations.reduce((s, l) => s + l.totalKg, 0);
+  check('consolidated = sum of location tabs', Math.abs(sum - sb.data.consolidated.totalKg) < 0.01, { sum, c: sb.data.consolidated.totalKg });
+  const ned = sb.data.locations.find((l) => l.code === 'NEDRA');
+  const bh = sb.data.locations.find((l) => l.code === 'BHRAMANWADA');
+  check('pending transfer shown as Nedra incoming / Bhramanwada dispatched, not in totals', ned.incomingTransitKg > 0 && bh.outgoingTransitKg > 0, { ned, bh });
+  const sn = await call(nedra.token, 'GET', '/production/inventory/location-summary');
+  check('Nedra summary contains only Nedra and no consolidated figure', sn.data.restricted && sn.data.locations.length === 1 && sn.data.locations[0].code === 'NEDRA' && sn.data.consolidated === null, sn.data);
+  const so = await call(owner.token, 'GET', '/production/inventory/location-summary');
+  check('Owner sees the same tabs as Bhramanwada', JSON.stringify(so.data.locations.map((l) => l.code)) === JSON.stringify(codes));
+  // Viewing never grants editing
+  const anyNedraInward = (await call(owner.token, 'GET', `/production/inwards?locationId=${loc.NEDRA}`)).data[0];
+  const e = await call(bhr.token, 'PATCH', `/production/inwards/${anyNedraInward.id}`, { remarks: 'view≠edit' });
+  check('Bhramanwada viewing Nedra tab still cannot edit Nedra data → 403', e.status === 403, e.status);
+});
+
 section('conc', async () => {
   console.log('\nRF-06 foundation — atomic stock updates under concurrency');
   const { nedra, loc } = ctx;

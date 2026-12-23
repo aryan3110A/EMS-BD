@@ -2582,6 +2582,79 @@ export class ProductionService {
     };
   }
 
+  /**
+   * 22.12.26 RF-03: one total per location for the Inventory location tabs, using the same
+   * formula as the product table (raw + WIP + processed lots + reserved + wastage + rejected).
+   * In-transit stock is reported separately, never inside a location total.
+   * Restricted users only receive their own location.
+   */
+  async getInventoryLocationSummary(user?: JwtPayload) {
+    const only = this.access.resolveViewLocation(user);
+    const [locations, balances, lots, outgoing] = await Promise.all([
+      this.prisma.inventoryLocation.findMany({ where: { isActive: true, ...(only ? { id: only } : {}) } }),
+      this.prisma.inventoryBalance.groupBy({
+        by: ['locationId', 'stockCategory'],
+        where: { quantityKg: { gt: 0 }, ...(only ? { locationId: only } : {}) },
+        _sum: { quantityKg: true },
+      }),
+      this.prisma.processedOutputLot.groupBy({
+        by: ['plantId'],
+        where: { availableKg: { gt: 0.001 }, status: 'AVAILABLE', ...(only ? { plantId: only } : {}) },
+        _sum: { availableKg: true },
+      }),
+      this.prisma.plantTransfer.groupBy({
+        by: ['sourceLocationId'],
+        where: { status: { in: [TransferStatus.IN_TRANSIT, TransferStatus.DISPATCHED] }, ...(only ? { sourceLocationId: only } : {}) },
+        _sum: { quantityKg: true },
+      }),
+    ]);
+    const r3 = (n: number) => Math.round(n * 1000) / 1000;
+    const COUNTED: string[] = [
+      StockCategory.RAW_MATERIAL,
+      StockCategory.WIP_CLEANING,
+      StockCategory.WIP_HULLING,
+      StockCategory.PROCESSED_RESERVED,
+      StockCategory.WASTAGE_INVENTORY,
+      StockCategory.WASTAGE_BY_PRODUCT,
+      StockCategory.SAMPLE_REJECTED,
+    ];
+    const order = ['BHRAMANWADA', 'NEDRA', 'INHOUSE'];
+    const rows = locations.map((l) => {
+      const at = (cats: string[]) =>
+        balances.filter((b) => b.locationId === l.id && cats.includes(b.stockCategory)).reduce((s, b) => s + (b._sum.quantityKg || 0), 0);
+      const processedKg = lots.find((x) => x.plantId === l.id)?._sum.availableKg || 0;
+      const rawKg = at([StockCategory.RAW_MATERIAL]);
+      const totalKg = at(COUNTED) + processedKg;
+      return {
+        locationId: l.id,
+        code: l.code,
+        name: l.name,
+        rawKg: r3(rawKg),
+        processedKg: r3(processedKg + at([StockCategory.PROCESSED_RESERVED])),
+        totalKg: r3(totalKg),
+        incomingTransitKg: r3(at([StockCategory.STOCK_IN_TRANSIT])),
+        outgoingTransitKg: r3(outgoing.find((o) => o.sourceLocationId === l.id)?._sum.quantityKg || 0),
+      };
+    });
+    const rank = (c: string) => (order.indexOf(c) === -1 ? 99 : order.indexOf(c));
+    const locs = rows
+      // Locations outside the three main sites (e.g. Outside Warehouse) only appear when they hold stock.
+      .filter((r) => order.includes(r.code) || r.totalKg > 0.001 || r.incomingTransitKg > 0.001 || r.outgoingTransitKg > 0.001)
+      .sort((a, b) => rank(a.code) - rank(b.code) || a.name.localeCompare(b.name));
+    return {
+      restricted: !!only,
+      locations: locs,
+      consolidated: only
+        ? null
+        : {
+            totalKg: r3(rows.reduce((s, r) => s + r.totalKg, 0)),
+            rawKg: r3(rows.reduce((s, r) => s + r.rawKg, 0)),
+            processedKg: r3(rows.reduce((s, r) => s + r.processedKg, 0)),
+            inTransitKg: r3(rows.reduce((s, r) => s + r.incomingTransitKg, 0)),
+          },
+    };
+  }
+
   async getInventoryByProduct(requestedLocationId?: string, user?: JwtPayload) {
     const locationId = this.access.resolveViewLocation(user, requestedLocationId);
     const balances = await this.prisma.inventoryBalance.findMany({

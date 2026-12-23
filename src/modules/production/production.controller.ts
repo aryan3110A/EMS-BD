@@ -143,6 +143,12 @@ export class ProductionController {
   }
 
   @Roles(...READ_ROLES)
+  @Get('inventory/location-summary')
+  inventoryLocationSummary(@CurrentUser() user: JwtPayload) {
+    return this.production.getInventoryLocationSummary(user);
+  }
+
+  @Roles(...READ_ROLES)
   @Get('inventory/products/:id/detail')
   inventoryProductDetail(
     @Param('id') id: string,
