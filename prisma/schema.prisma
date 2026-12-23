@@ -36,6 +36,8 @@ model User {
   department          String?
   /// InventoryLocation id this user works at (informational; shown in Accounts)
   productionUnitId    String?
+  /// 22.12.26 RF-01/02: ALL = may view every location; OWN_LOCATION = restricted to productionUnitId
+  inventoryScope      String   @default("ALL")
   lastLoginAt         DateTime?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt

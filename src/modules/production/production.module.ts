@@ -4,6 +4,7 @@ import { ProductionController } from './production.controller';
 import { ProductionService } from './production.service';
 import { JobWorkService } from './job-work.service';
 import { ProductionAuditService } from './production-audit.service';
+import { LocationAccessService } from './location-access.service';
 
 @Module({
   imports: [PrismaModule],
@@ -12,7 +13,8 @@ import { ProductionAuditService } from './production-audit.service';
     ProductionService,
     JobWorkService,
     ProductionAuditService,
+    LocationAccessService,
   ],
-  exports: [ProductionService, JobWorkService],
+  exports: [ProductionService, JobWorkService, LocationAccessService],
 })
 export class ProductionModule {}

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -7,6 +7,7 @@ import type { JwtPayload } from '../../common/decorators/current-user.decorator'
 import { UserRole } from '../../common/constants/enums';
 import { ProductionService } from './production.service';
 import { JobWorkService } from './job-work.service';
+import { LocationAccessService } from './location-access.service';
 import {
   AddInputDto,
   AllocateFromStockDto,
@@ -67,6 +68,7 @@ export class ProductionController {
   constructor(
     private production: ProductionService,
     private jobWork: JobWorkService,
+    private access: LocationAccessService,
   ) {}
 
   @Roles(...READ_ROLES)
@@ -119,30 +121,35 @@ export class ProductionController {
 
   @Roles(...READ_ROLES)
   @Get('inwards')
-  listInwards(@Query() query: InwardQueryDto) {
-    return this.production.listInwards(query);
+  listInwards(@Query() query: InwardQueryDto, @CurrentUser() user: JwtPayload) {
+    return this.production.listInwards(query, user);
   }
 
   @Roles(...READ_ROLES)
   @Get('inventory/balances')
   balances(
-    @Query('locationId') locationId?: string,
-    @Query('productId') productId?: string,
-    @Query('stockCategory') stockCategory?: string,
+    @Query('locationId') locationId: string | undefined,
+    @Query('productId') productId: string | undefined,
+    @Query('stockCategory') stockCategory: string | undefined,
+    @CurrentUser() user: JwtPayload,
   ) {
-    return this.production.getBalances({ locationId, productId, stockCategory });
+    return this.production.getBalances({ locationId, productId, stockCategory }, user);
   }
 
   @Roles(...READ_ROLES)
   @Get('inventory/by-product')
-  inventoryByProduct(@Query('locationId') locationId?: string) {
-    return this.production.getInventoryByProduct(locationId);
+  inventoryByProduct(@Query('locationId') locationId: string | undefined, @CurrentUser() user: JwtPayload) {
+    return this.production.getInventoryByProduct(locationId, user);
   }
 
   @Roles(...READ_ROLES)
   @Get('inventory/products/:id/detail')
-  inventoryProductDetail(@Param('id') id: string, @Query('locationId') locationId?: string) {
-    return this.production.getInventoryProductDetail(id, locationId);
+  inventoryProductDetail(
+    @Param('id') id: string,
+    @Query('locationId') locationId: string | undefined,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.production.getInventoryProductDetail(id, locationId, user);
   }
 
   @Roles(...READ_ROLES)
@@ -153,8 +160,12 @@ export class ProductionController {
 
   @Roles(...READ_ROLES)
   @Get('wastage-lots')
-  wastageLots(@Query('productId') productId?: string, @Query('locationId') locationId?: string) {
-    return this.production.listWastageLots({ productId, locationId });
+  wastageLots(
+    @Query('productId') productId: string | undefined,
+    @Query('locationId') locationId: string | undefined,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.production.listWastageLots({ productId, locationId }, user);
   }
 
   @Roles(...PRODUCTION_OPS)
@@ -193,8 +204,8 @@ export class ProductionController {
 
   @Roles(...READ_ROLES)
   @Get('runs')
-  listRuns(@Query('includeDeleted') includeDeleted?: string) {
-    return this.production.listRuns(includeDeleted === 'true');
+  listRuns(@Query('includeDeleted') includeDeleted: string | undefined, @CurrentUser() user: JwtPayload) {
+    return this.production.listRuns(includeDeleted === 'true', user);
   }
 
   @Roles(...PRODUCTION_OPS)
@@ -205,8 +216,8 @@ export class ProductionController {
 
   @Roles(...READ_ROLES)
   @Get('runs/:id')
-  getRun(@Param('id') id: string) {
-    return this.production.getRunDetail(id);
+  getRun(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+    return this.production.getRunDetail(id, user);
   }
 
   @Roles(...INVENTORY_OPS)
@@ -279,8 +290,12 @@ export class ProductionController {
 
   @Roles(...READ_ROLES)
   @Get('fulfilment/processed-stock')
-  fulfilmentStock(@Query('productId') productId?: string, @Query('locationId') locationId?: string) {
-    return this.production.getProcessedStockForFulfilment(productId, locationId);
+  fulfilmentStock(
+    @Query('productId') productId: string | undefined,
+    @Query('locationId') locationId: string | undefined,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.production.getProcessedStockForFulfilment(productId, locationId, user);
   }
 
   @Roles(...READ_ROLES)
@@ -297,8 +312,8 @@ export class ProductionController {
 
   @Roles(...READ_ROLES)
   @Get('processed-lots')
-  processedLots() {
-    return this.production.listProcessedLots();
+  processedLots(@CurrentUser() user: JwtPayload) {
+    return this.production.listProcessedLots(user);
   }
 
   @Roles(...READ_ROLES)
@@ -315,14 +330,14 @@ export class ProductionController {
 
   @Roles(...READ_ROLES)
   @Get('rejected-lots')
-  rejectedLots() {
-    return this.production.listRejectedLots();
+  rejectedLots(@CurrentUser() user: JwtPayload) {
+    return this.production.listRejectedLots(user);
   }
 
   @Roles(...READ_ROLES)
   @Get('transfers')
-  transfers() {
-    return this.production.listTransfers();
+  transfers(@CurrentUser() user: JwtPayload) {
+    return this.production.listTransfers(user);
   }
 
   @Roles(...INVENTORY_OPS)
@@ -440,9 +455,9 @@ export class ProductionController {
 
   @Roles(...READ_ROLES)
   @Get('dashboard')
-  async dashboard() {
+  async dashboard(@CurrentUser() user: JwtPayload) {
     const [base, jw] = await Promise.all([
-      this.production.getOwnerDashboard(),
+      this.production.getOwnerDashboard(user),
       this.jobWork.dashboardStats(),
     ]);
     return { ...base, jobWork: jw };
@@ -450,7 +465,13 @@ export class ProductionController {
 
   @Roles(UserRole.SUPER_ADMIN, UserRole.OFFICE_ADMIN, UserRole.PRODUCTION_TEAM)
   @Get('audit')
-  audit(@Query('module') module?: string, @Query('recordNumber') recordNumber?: string) {
+  audit(
+    @Query('module') module: string | undefined,
+    @Query('recordNumber') recordNumber: string | undefined,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    // 22.12.26 RF-01: the production audit trail spans every plant; plant-restricted users may not read it.
+    if (this.access.isRestricted(user)) throw new ForbiddenException('The production audit log is not available for plant-restricted accounts.');
     return this.production.listAudit({ module, recordNumber });
   }
 }

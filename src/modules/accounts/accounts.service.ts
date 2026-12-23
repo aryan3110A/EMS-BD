@@ -6,7 +6,7 @@ import { UserRole } from '../../common/constants/enums';
 import { CreateAccountDto, UpdateAccountDto } from './accounts.dto';
 
 const PUBLIC_SELECT = {
-  id: true, name: true, email: true, role: true, department: true, productionUnitId: true, officeId: true,
+  id: true, name: true, email: true, role: true, department: true, productionUnitId: true, inventoryScope: true, officeId: true,
   isActive: true, canDeleteProduction: true, createdAt: true, lastLoginAt: true,
 } as const;
 
@@ -76,9 +76,17 @@ export class AccountsService {
     if (dto.officeId && !(await this.prisma.office.findUnique({ where: { id: dto.officeId } }))) throw new BadRequestException('Unknown office');
   }
 
+  /** A plant-restricted account must have a production unit, otherwise it could see nothing. */
+  private checkScope(scope: string | undefined | null, productionUnitId: string | undefined | null) {
+    if (scope === 'OWN_LOCATION' && !productionUnitId) {
+      throw new BadRequestException('Select a production unit before restricting the account to its own location');
+    }
+  }
+
   async create(dto: CreateAccountDto, actor: JwtPayload) {
     this.checkPassword(dto.password);
     await this.validateRefs(dto);
+    this.checkScope(dto.inventoryScope, dto.productionUnitId);
     const email = dto.email.trim().toLowerCase();
     if (await this.prisma.user.findUnique({ where: { email } })) throw new ConflictException('An account with this email already exists');
     const office = dto.officeId ?? (await this.prisma.office.findFirst({ where: { isActive: true }, orderBy: { createdAt: 'asc' } }))?.id;
@@ -86,6 +94,7 @@ export class AccountsService {
       data: {
         name: dto.name.trim(), email, role: dto.role, passwordHash: await bcrypt.hash(dto.password, 10),
         department: dto.department?.trim() || null, productionUnitId: dto.productionUnitId || null, officeId: office ?? null,
+        inventoryScope: dto.inventoryScope || 'ALL',
         canDeleteProduction: dto.role === UserRole.SUPER_ADMIN ? true : !!dto.canDeleteProduction,
       },
       select: PUBLIC_SELECT,
@@ -121,6 +130,11 @@ export class AccountsService {
       if (dto[k] !== undefined) data[k] = typeof dto[k] === 'string' ? (dto[k] as string).trim() || null : dto[k];
     }
     if (dto.canDeleteProduction !== undefined) data.canDeleteProduction = dto.canDeleteProduction;
+    if (dto.inventoryScope !== undefined) data.inventoryScope = dto.inventoryScope;
+    this.checkScope(
+      (data.inventoryScope as string | undefined) ?? user.inventoryScope,
+      'productionUnitId' in data ? (data.productionUnitId as string | null) : user.productionUnitId,
+    );
     if (!Object.keys(data).length) return user;
     const updated = await this.prisma.user.update({ where: { id }, data, select: PUBLIC_SELECT });
     const before: Record<string, unknown> = {}, after: Record<string, unknown> = {};

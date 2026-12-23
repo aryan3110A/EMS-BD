@@ -40,6 +40,7 @@ export class AuthService {
         officeId: user.officeId ?? undefined,
         officeName: user.office?.name,
         canDeleteProduction: user.role === 'SUPER_ADMIN' || user.canDeleteProduction,
+        ...(await this.locationInfo(user)),
       },
     };
   }
@@ -58,6 +59,23 @@ export class AuthService {
       officeId: user.officeId,
       officeName: user.office?.name,
       canDeleteProduction: user.role === 'SUPER_ADMIN' || user.canDeleteProduction,
+      ...(await this.locationInfo(user)),
+    };
+  }
+
+  /** 22.12.26 RF-01/02: home location + inventory scope, same rules as JwtStrategy.validate */
+  private async locationInfo(user: { productionUnitId: string | null; inventoryScope: string }) {
+    const home = user.productionUnitId
+      ? await this.prisma.inventoryLocation.findUnique({
+          where: { id: user.productionUnitId },
+          select: { id: true, code: true, name: true },
+        })
+      : null;
+    return {
+      homeLocationId: home?.id ?? null,
+      homeLocationCode: home?.code ?? null,
+      homeLocationName: home?.name ?? null,
+      inventoryScope: home && user.inventoryScope === 'OWN_LOCATION' ? 'OWN_LOCATION' : 'ALL',
     };
   }
 }
