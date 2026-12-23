@@ -763,6 +763,103 @@ section('rf07', async () => {
   check('Bhramanwada local sales not in Nedra logs', !nl.some((r) => r.referenceId === s1.data.id));
 });
 
+section('rf12', async () => {
+  console.log('\nRF-12 — roasted products across inward, transfers, contracts, fulfilment');
+  const { owner, bhr, nedra, loc } = ctx;
+  const B = loc.BHRAMANWADA;
+  const N = loc.NEDRA;
+  const today = new Date().toISOString().slice(0, 10);
+  const prods = (await call(owner.token, 'GET', '/masters/products')).data;
+  const P = Object.fromEntries(prods.map((p) => [p.code, p]));
+  const bal = async (code, cat, l) =>
+    ((await call(owner.token, 'GET', `/production/inventory/balances?stockCategory=${cat}&productId=${P[code].id}&locationId=${l}`)).data[0] || {}).quantityKg || 0;
+  const lotsAt = async (code, l) =>
+    (await call(owner.token, 'GET', '/production/processed-lots')).data.filter((x) => x.productId === P[code].id && x.plantId === l);
+  const lotSum = async (code, l) => (await lotsAt(code, l)).reduce((s, x) => s + x.availableKg, 0);
+
+  // ── Contract product selection: RNSS / RHSS are selectable with a Normal variant
+  for (const code of ['RNSS', 'RHSS']) {
+    check(`${code} selectable for contracts (active, Normal variant)`, P[code]?.isActive && P[code].variants?.some((v) => v.code === 'NORMAL'), P[code]?.variants);
+  }
+
+  // ── Fixtures: roasted inwards at Bhramanwada
+  const anyInward = (await call(owner.token, 'GET', '/production/inwards')).data[0];
+  const inward = (productId, weight) =>
+    call(bhr.token, 'POST', '/production/inwards', {
+      supplierId: anyInward.supplierId, inwardDate: today, truckNumber: 'TEST-RF12', productId,
+      numberOfBags: 10, weight, unit: 'KG', inwardTypeId: anyInward.inwardTypeId, locationId: B,
+    });
+  const rh = await inward(P.RHSS.id, 1500);
+  const rn = await inward(P.RNSS.id, 300);
+  check('fixture inwards RHSS 1,500 + RNSS 300', rh.status < 300 && rn.status < 300, [rh.data?.message, rn.data?.message]);
+  const rhLot = (await lotsAt('RHSS', B)).find((l) => l.lotNumber === `${rh.data.inwardNumber}-LOT`);
+  const rnLot = (await lotsAt('RNSS', B)).find((l) => l.lotNumber === `${rn.data.inwardNumber}-LOT`);
+  check('roasted inward lots exist', !!rhLot && !!rnLot);
+
+  // ── Transfer RHSS Bhramanwada → Nedra (product-level processed transfer)
+  const b0 = await bal('RHSS', 'PROCESSED_AVAILABLE', B);
+  const n0 = await bal('RHSS', 'PROCESSED_AVAILABLE', N);
+  const nLots0 = await lotSum('RHSS', N);
+  const tr = await call(bhr.token, 'POST', '/production/transfers', {
+    transferDate: today, sourceLocationId: B, destLocationId: N, stockCategory: 'PROCESSED_AVAILABLE', productId: P.RHSS.id, quantity: 200, unit: 'KG', numberOfBags: 8,
+  });
+  check('RHSS transfer created', tr.status < 300, tr.data?.message);
+  const dp = await call(bhr.token, 'POST', `/production/transfers/${tr.data.id}/dispatch`, {});
+  check('RHSS transfer dispatched', dp.status < 300, dp.data?.message);
+  check('Bhramanwada RHSS −200 on dispatch', Math.abs((await bal('RHSS', 'PROCESSED_AVAILABLE', B)) - (b0 - 200)) < 0.001);
+  check('Bhramanwada RHSS lots = balance after dispatch', Math.abs((await lotSum('RHSS', B)) - (await bal('RHSS', 'PROCESSED_AVAILABLE', B))) < 0.001);
+  const ac = await call(nedra.token, 'POST', `/production/transfers/${tr.data.id}/receive`, {});
+  check('Nedra accepts RHSS transfer', ac.status < 300, ac.data?.message);
+  check('Nedra RHSS +200 (balance and lots)', Math.abs((await bal('RHSS', 'PROCESSED_AVAILABLE', N)) - (n0 + 200)) < 0.001 && Math.abs((await lotSum('RHSS', N)) - (nLots0 + 200)) < 0.001);
+  const nInv = (await call(nedra.token, 'GET', '/production/inventory/by-product')).data;
+  const nRows = Array.isArray(nInv) ? nInv : nInv.rows || nInv.products || [];
+  check('RHSS visible in Nedra inventory', nRows.some((r) => (r.productId || r.product?.id) === P.RHSS.id), nRows.length);
+
+  // ── Contract requiring RHSS → exact product fulfilment
+  const [pk, sp, buyers, ports, offices] = await Promise.all(
+    ['/masters/packaging', '/masters/salespersons', '/masters/buyers', '/masters/ports', '/offices'].map((p) => call(owner.token, 'GET', p).then((r) => r.data)),
+  );
+  const v = P.RHSS.variants.find((x) => x.code === 'NORMAL');
+  const c = await call(owner.token, 'POST', '/contracts', {
+    officeId: offices[0].id, contractDate: today, salespersonId: sp[0].id, buyerId: buyers[0].id, productId: P.RHSS.id, productVariantId: v.id,
+    processingType: 'Normal', totalMt: 1, quantityUnit: 'MT', numberOfContainers: 1, incoterm: 'FOB', fobPrice: 2000, fobCurrency: 'USD', fobPriceUnit: 'PER_MT',
+    exchangeRate: 83, paymentType: 'ADVANCE', advancePercentage: 20, balancePaymentMode: 'BANK', packagingTypeId: pk[0].id, packagingSizeId: pk[0].sizes[0].id,
+    packingSizeValue: 25, packingSizeUnit: 'KG', destinationPortId: ports.find((p) => p.portType !== 'LOADING').id, shipmentMonth: 'Jan-27', shipmentYear: 2027,
+    expectedShipmentDate: '2027-01-20', euClassification: 'NON_EU', status: 'UNDER_PREPARATION',
+    containerProducts: [{ containerIndex: 1, productId: P.RHSS.id, productVariantId: v.id, processingType: 'Normal', quantityMt: 1 }],
+  });
+  check('contract with RHSS created', c.status < 300, c.data?.message);
+  const match = (await call(owner.token, 'GET', `/production/fulfilment/matching-containers?productId=${P.RHSS.id}`)).data.find((m) => m.contractId === c.data.id);
+  check('RHSS container appears for RHSS fulfilment', !!match && Math.abs(match.pendingKg - 1000) < 0.001, match);
+  for (const code of ['HSS', 'RNSS']) {
+    const m = (await call(owner.token, 'GET', `/production/fulfilment/matching-containers?productId=${P[code].id}`)).data.find((x) => x.contractId === c.data.id);
+    check(`RHSS container NOT offered for ${code}`, !m);
+  }
+  const stock = (await call(owner.token, 'GET', `/production/fulfilment/processed-stock?productId=${P.RHSS.id}`)).data;
+  check('fulfilment stock for RHSS lists only RHSS lots', stock.lots.length > 0 && stock.lots.every((l) => l.product.code === 'RHSS'), stock.lots.map((l) => l.product.code));
+  const line = match.productLines[0];
+  const base = { contractId: c.data.id, containerId: match.containerId, containerProductId: line.id, quantity: 100, unit: 'KG' };
+  const wrongLot = await call(bhr.token, 'POST', '/production/fulfilment/from-stock', { ...base, productId: P.RNSS.id, processedLotId: rnLot.id });
+  check('RNSS lot cannot fulfil an RHSS line', wrongLot.status === 400, wrongLot.data?.message);
+  const spoof = await call(bhr.token, 'POST', '/production/fulfilment/from-stock', { ...base, productId: P.RHSS.id, processedLotId: rnLot.id });
+  check('RNSS lot posted as RHSS refused (product mismatch)', spoof.status === 400, spoof.data?.message);
+  const hssLot = (await call(owner.token, 'GET', '/production/processed-lots')).data.find((l) => l.product?.code === 'HSS' && l.plantId === B);
+  if (hssLot) {
+    const h = await call(bhr.token, 'POST', '/production/fulfilment/from-stock', { ...base, productId: P.HSS.id, processedLotId: hssLot.id });
+    check('HSS lot cannot fulfil an RHSS line', h.status === 400, h.data?.message);
+  }
+  const nedraAlloc = await call(nedra.token, 'POST', '/production/fulfilment/from-stock', { ...base, productId: P.RHSS.id, processedLotId: rhLot.id });
+  check('Nedra cannot allocate a Bhramanwada RHSS lot → 403', nedraAlloc.status === 403, nedraAlloc.status);
+  const rb0 = await bal('RHSS', 'PROCESSED_AVAILABLE', B);
+  const ok = await call(bhr.token, 'POST', '/production/fulfilment/from-stock', { ...base, quantity: 1000, productId: P.RHSS.id, processedLotId: rhLot.id });
+  check('RHSS lot fulfils the RHSS line (1,000 kg)', ok.status < 300, ok.data?.message);
+  check('RHSS available −1,000, reserved +1,000', Math.abs((await bal('RHSS', 'PROCESSED_AVAILABLE', B)) - (rb0 - 1000)) < 0.001 &&
+    (await bal('RHSS', 'PROCESSED_RESERVED', B)) >= 1000 - 0.001);
+  const again = await call(bhr.token, 'POST', '/production/fulfilment/from-stock', { ...base, quantity: 1, productId: P.RHSS.id, processedLotId: rhLot.id });
+  check('cannot over-fulfil the container', again.status === 400, again.data?.message);
+  check('RHSS lots = available balance at Bhramanwada', Math.abs((await lotSum('RHSS', B)) - (await bal('RHSS', 'PROCESSED_AVAILABLE', B))) < 0.001);
+});
+
 (async () => {
   ctx.owner = await login('admin@ems.com');
   ctx.bhr = await login('bhramanwada.prod@ems.com');
