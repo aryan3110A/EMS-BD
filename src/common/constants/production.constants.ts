@@ -38,6 +38,8 @@ export const ProductionSource = {
   JOB_WORK: 'JOB_WORK',
   WASTAGE_REPROCESSING: 'WASTAGE_REPROCESSING',
   SAMPLING_REJECTED_REPROCESSING: 'SAMPLING_REJECTED_REPROCESSING',
+  /** 22.12.26 RF-11: finished (roasted) product received directly by inward */
+  PURCHASED: 'PURCHASED',
 } as const;
 export type ProductionSource = (typeof ProductionSource)[keyof typeof ProductionSource];
 

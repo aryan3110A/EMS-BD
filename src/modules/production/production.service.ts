@@ -96,6 +96,11 @@ export class ProductionService {
     return !!ProductionService.nssFamily(p);
   }
 
+  /** 22.12.26 RF-10/11: roasted finished products (RNSS / RHSS). */
+  static isRoasted(p?: { code: string } | null) {
+    return !!p && (p.code === 'RNSS' || p.code === 'RHSS');
+  }
+
   private static isHulledSesame(p?: { code: string; name: string } | null) {
     return !!p && (p.code === 'HSS' || /^hulled\s+sesame/i.test(p.name));
   }
@@ -286,6 +291,10 @@ export class ProductionService {
     if (weightKg <= 0) throw new BadRequestException('Weight must be greater than zero');
     if ((dto.numberOfBags ?? 0) < 0) throw new BadRequestException('Number of bags cannot be negative');
 
+    // 22.12.26 RF-11: roasted products arrive as finished (processed) stock, no production run.
+    const product = await this.prisma.product.findUnique({ where: { id: dto.productId } });
+    if (!product?.isActive) throw new BadRequestException('Product not found or inactive');
+    const roasted = ProductionService.isRoasted(product);
     let inwardNumber = '';
     const created = await this.tx(async (tx) => {
       inwardNumber = await this.nextNumber('INW', 'inward', tx);
@@ -317,14 +326,15 @@ export class ProductionService {
       await this.ledger.postTxn(tx, {
         txnType: LedgerTxnType.RAW_MATERIAL_INWARD,
         productId: dto.productId,
-        stockCategory: StockCategory.RAW_MATERIAL,
+        stockCategory: roasted ? StockCategory.PROCESSED_AVAILABLE : StockCategory.RAW_MATERIAL,
         destLocationId: dto.locationId,
         quantityInKg: weightKg,
         referenceType: 'INWARD',
         referenceId: inward.id,
-        remarks: `Inward ${inwardNumber}`,
+        remarks: roasted ? `Inward ${inwardNumber} — finished roasted product` : `Inward ${inwardNumber}`,
         createdById: user.sub,
       });
+      if (roasted) await this.createInwardLot(tx, inward);
 
       return inward;
     });
@@ -339,6 +349,30 @@ export class ProductionService {
     });
 
     return created;
+  }
+
+  /** RF-11: the processed lot that carries a roasted inward's stock (traceable by number). */
+  private static inwardLotNumber(inwardNumber: string) {
+    return `${inwardNumber}-LOT`;
+  }
+
+  private createInwardLot(
+    tx: Prisma.TransactionClient,
+    inward: { inwardNumber: string; productId: string; locationId: string; weightKg: number; inwardDate: Date },
+  ) {
+    return tx.processedOutputLot.create({
+      data: {
+        lotNumber: ProductionService.inwardLotNumber(inward.inwardNumber),
+        productId: inward.productId,
+        plantId: inward.locationId,
+        processType: 'PURCHASED',
+        quantityKg: inward.weightKg,
+        availableKg: inward.weightKg,
+        completionDate: inward.inwardDate,
+        status: 'AVAILABLE',
+        productionSource: ProductionSource.PURCHASED,
+      },
+    });
   }
 
   /**
@@ -389,6 +423,21 @@ export class ProductionService {
         'This inward has already been used in production, so product, quantity and location cannot be changed. Date, truck, party, price and remarks can still be edited.',
       );
     }
+    // RF-11: roasted inwards hold finished stock in a lot; it may only be corrected while untouched.
+    const [curProduct, nextProduct] = await Promise.all([
+      this.prisma.product.findUnique({ where: { id: cur.productId } }),
+      next.productId === cur.productId ? null : this.prisma.product.findUnique({ where: { id: next.productId } }),
+    ]);
+    const wasRoasted = ProductionService.isRoasted(curProduct);
+    const isRoasted = ProductionService.isRoasted(nextProduct ?? curProduct);
+    const curLot = wasRoasted
+      ? await this.prisma.processedOutputLot.findUnique({ where: { lotNumber: ProductionService.inwardLotNumber(cur.inwardNumber) } })
+      : null;
+    if (stockChanged && wasRoasted && (!curLot || curLot.status !== 'AVAILABLE' || curLot.reservedKg > 0.001 || curLot.availableKg < cur.weightKg - 0.001)) {
+      throw new BadRequestException(
+        'This roasted-product inward has already been used (allocated, transferred, sold or processed), so product, quantity and location cannot be changed. Date, truck, party, price and remarks can still be edited.',
+      );
+    }
 
     const changes: Record<string, { from: unknown; to: unknown }> = {};
     for (const k of Object.keys(next) as (keyof typeof next)[]) {
@@ -400,10 +449,18 @@ export class ProductionService {
 
     const updated = await this.tx(async (tx) => {
       if (stockChanged) {
+        if (curLot) {
+          // Claim the untouched lot (conditional: fails if it was used meanwhile).
+          const claimed = await tx.processedOutputLot.updateMany({
+            where: { id: curLot.id, status: 'AVAILABLE', reservedKg: { lte: 0.001 }, availableKg: { gte: cur.weightKg - 0.001 } },
+            data: { availableKg: 0, quantityKg: 0, status: 'CANCELLED' },
+          });
+          if (claimed.count !== 1) throw new BadRequestException('This inward lot was just used. Refresh and try again.');
+        }
         await this.ledger.postTxn(tx, {
           txnType: LedgerTxnType.STOCK_ADJUSTMENT,
           productId: cur.productId,
-          stockCategory: StockCategory.RAW_MATERIAL,
+          stockCategory: wasRoasted ? StockCategory.PROCESSED_AVAILABLE : StockCategory.RAW_MATERIAL,
           sourceLocationId: cur.locationId,
           quantityOutKg: cur.weightKg,
           referenceType: 'INWARD',
@@ -414,7 +471,7 @@ export class ProductionService {
         await this.ledger.postTxn(tx, {
           txnType: LedgerTxnType.STOCK_ADJUSTMENT,
           productId: next.productId,
-          stockCategory: StockCategory.RAW_MATERIAL,
+          stockCategory: isRoasted ? StockCategory.PROCESSED_AVAILABLE : StockCategory.RAW_MATERIAL,
           destLocationId: next.locationId,
           quantityInKg: next.weightKg,
           referenceType: 'INWARD',
@@ -422,6 +479,16 @@ export class ProductionService {
           remarks: `Inward ${cur.inwardNumber} edited — corrected entry`,
           createdById: user.sub,
         });
+        if (isRoasted) {
+          if (curLot) {
+            await tx.processedOutputLot.update({
+              where: { id: curLot.id },
+              data: { productId: next.productId, plantId: next.locationId, quantityKg: next.weightKg, availableKg: next.weightKg, status: 'AVAILABLE', completionDate: next.inwardDate },
+            });
+          } else {
+            await this.createInwardLot(tx, { inwardNumber: cur.inwardNumber, ...next });
+          }
+        }
       }
       return tx.rawMaterialInward.update({
         where: { id },

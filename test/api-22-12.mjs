@@ -340,6 +340,70 @@ section('rf10', async () => {
   check('legacy THSS left untouched (inactive)', !thss || thss.isActive === false);
 });
 
+section('rf11', async () => {
+  console.log('\nRF-11 — direct inward of roasted products (finished stock, no production)');
+  const { owner, bhr, nedra, loc } = ctx;
+  const today = new Date().toISOString().slice(0, 10);
+  const prods = (await call(owner.token, 'GET', '/masters/products')).data;
+  const rnss = prods.find((p) => p.code === 'RNSS');
+  const rhss = prods.find((p) => p.code === 'RHSS');
+  const sup = (await call(owner.token, 'GET', '/production/masters/suppliers')).data[0];
+  const type = (await call(owner.token, 'GET', '/production/masters/inward-types')).data[0];
+  const runsBefore = (await call(owner.token, 'GET', '/production/runs')).data.length;
+  const mkInward = (token, productId, locationId, weight) =>
+    call(token, 'POST', '/production/inwards', {
+      supplierId: sup.id, inwardDate: today, truckNumber: 'RST-1', productId, numberOfBags: 40, weight, unit: 'KG', inwardTypeId: type.id, locationId,
+    });
+  const r1 = await mkInward(bhr.token, rnss.id, loc.BHRAMANWADA, 2000);
+  check('Bhramanwada inwards 2,000 kg RNSS', r1.status === 201, r1.data);
+  const r2 = await mkInward(nedra.token, rhss.id, loc.NEDRA, 1500);
+  check('Nedra inwards 1,500 kg RHSS', r2.status === 201, r2.data);
+  ctx.rnssInward = r1.data;
+  ctx.rhssInward = r2.data;
+  const inv = async (token, l, pid) => (await call(token, 'GET', `/production/inventory/by-product?locationId=${l}`)).data.find((p) => p.productId === pid) || {};
+  const b = await inv(bhr.token, loc.BHRAMANWADA, rnss.id);
+  check('RNSS appears as finished (processed, unassigned) stock — not raw', b.processedKg === 2000 && (b.rawKg || 0) === 0, b);
+  const n = await inv(nedra.token, loc.NEDRA, rhss.id);
+  check('RHSS appears as finished stock at Nedra', n.processedKg === 1500 && (n.rawKg || 0) === 0, n);
+  check('no production run was created', (await call(owner.token, 'GET', '/production/runs')).data.length === runsBefore);
+  const lots = (await call(owner.token, 'GET', '/production/processed-lots')).data;
+  const lot = lots.find((l) => l.lotNumber === `${r1.data.inwardNumber}-LOT`);
+  check('lot traceable to the inward number, source PURCHASED, at Bhramanwada', lot && lot.productionSource === 'PURCHASED' && lot.plantId === loc.BHRAMANWADA && lot.availableKg === 2000, lot);
+  const fs = (await call(owner.token, 'GET', `/production/fulfilment/processed-stock?productId=${rnss.id}`)).data;
+  check('RNSS immediately available for fulfilment', fs.totalAvailableKg >= 2000, fs.totalAvailableKg);
+  const nl = (await call(nedra.token, 'GET', '/production/inventory/ledger?take=50')).data;
+  check('Nedra log shows the RHSS inward as processed stock in', nl.some((r) => r.referenceId === r2.data.id && r.stockCategory === 'PROCESSED_AVAILABLE' && r.quantityInKg === 1500));
+  const nlots = (await call(nedra.token, 'GET', '/production/processed-lots')).data;
+  check('Nedra sees only Nedra processed lots', nlots.every((l) => l.plantId === loc.NEDRA) && nlots.some((l) => l.productId === rhss.id));
+
+  // Edit while untouched: quantity correction moves the finished stock correctly.
+  const e1 = await call(bhr.token, 'PATCH', `/production/inwards/${r1.data.id}`, { weight: 2100, unit: 'KG' });
+  check('untouched roasted inward can be corrected (2,000 → 2,100)', e1.status === 200, e1.data);
+  const b2 = await inv(bhr.token, loc.BHRAMANWADA, rnss.id);
+  check('finished stock now 2,100 (no double count)', b2.processedKg === 2100, b2);
+  // Transfer part of the lot → lot used → stock fields locked.
+  const lotAfter = (await call(owner.token, 'GET', '/production/processed-lots')).data.find((l) => l.lotNumber === `${r1.data.inwardNumber}-LOT`);
+  const tr = await call(bhr.token, 'POST', '/production/transfers', {
+    transferDate: today, sourceLocationId: loc.BHRAMANWADA, destLocationId: loc.NEDRA, stockCategory: 'PROCESSED_AVAILABLE', productId: rnss.id, processedLotId: lotAfter.id, quantity: 100, unit: 'KG',
+  });
+  check('processed RNSS lot transfer created', tr.status === 201, tr.data);
+  const wrongPlant = await call(nedra.token, 'POST', '/production/transfers', {
+    transferDate: today, sourceLocationId: loc.NEDRA, destLocationId: loc.BHRAMANWADA, stockCategory: 'PROCESSED_AVAILABLE', productId: rnss.id, processedLotId: lotAfter.id, quantity: 1, unit: 'KG',
+  });
+  check('lot from another plant cannot be transferred from Nedra', wrongPlant.status === 400, wrongPlant.data?.message);
+  await call(bhr.token, 'POST', `/production/transfers/${tr.data.id}/dispatch`);
+  const e2 = await call(bhr.token, 'PATCH', `/production/inwards/${r1.data.id}`, { weight: 50, unit: 'KG' });
+  check('roasted inward locked for quantity once its lot is used', e2.status === 400, e2.data?.message);
+  const e3 = await call(bhr.token, 'PATCH', `/production/inwards/${r1.data.id}`, { truckNumber: 'RST-1-FIX' });
+  check('…but truck / date / remarks can still be edited', e3.status === 200, e3.status);
+  const acc = await call(nedra.token, 'POST', `/production/transfers/${tr.data.id}/receive`);
+  check('Nedra accepts the RNSS transfer', acc.status < 300, acc.data?.message);
+  const n2 = await inv(nedra.token, loc.NEDRA, rnss.id);
+  check('RNSS arrives at Nedra as finished stock (100 kg)', n2.processedKg === 100, n2);
+  const b3 = await inv(bhr.token, loc.BHRAMANWADA, rnss.id);
+  check('Bhramanwada RNSS finished stock reduced to 2,000', b3.processedKg === 2000, b3);
+});
+
 section('conc', async () => {
   console.log('\nRF-06 foundation — atomic stock updates under concurrency');
   const { nedra, loc } = ctx;
