@@ -118,7 +118,7 @@ export class ProductionService {
         const hss = await this.prisma.product.findFirst({
           where: { OR: [{ code: 'HSS' }, { name: { equals: 'Hulled Sesame Seeds', mode: 'insensitive' } }], isActive: true },
         });
-        if (!hss) throw new BadRequestException('Active product "Hulled Sesame Seeds" (code HSS) is required to finalise Hulling + Sortex output');
+        if (!hss) throw new BadRequestException('Active product "Hulled Sesame Seeds" (code HSS) is required to finalise Cleaning + Hulling + Sortex output');
         return { productId: hss.id, productName: hss.name, category: StockCategory.PROCESSED_AVAILABLE, note: null as string | null };
       }
       const sortexed = run.processType === ProcessType.SORTEX || fam.form === 'SORTEXED';
@@ -764,7 +764,7 @@ export class ProductionService {
     const stage1Product = fam ? run.product.name.replace(/\s*–\s*(Cleaned|Sortexed)$/i, '') + ' – Cleaned' : run.product.name;
     const stage2Performed = !cleaningOnly && !!run.hullingFinalizedAt;
     const round = (n: number) => Math.round(n * 1000) / 1000;
-    const processLabel = run.processType === ProcessType.SORTEX ? 'Sortex' : run.processType === ProcessType.CLEANING ? 'Cleaning' : 'Hulling + Sortex';
+    const processLabel = run.processType === ProcessType.SORTEX ? 'Sortex' : run.processType === ProcessType.CLEANING ? 'Cleaning' : 'Cleaning + Hulling + Sortex'; // RF-13 label only
     const net = run.netOutputKg || 0;
     const finalKg = cleaningOnly ? (stage1Performed ? net : 0) : stage2Performed ? net : 0;
     const lots = await this.prisma.processedOutputLot.aggregate({ where: { productionRunId: id, status: 'AVAILABLE' }, _sum: { availableKg: true } });
@@ -853,7 +853,7 @@ export class ProductionService {
     if (isHullingSortex) {
       if (!ProductionService.isNaturalSesame(product)) {
         throw new BadRequestException(
-          'Hulling + Sortex process is only permitted for Natural Sesame Seeds.',
+          'Cleaning + Hulling + Sortex process is only permitted for Natural Sesame Seeds.',
         );
       }
     }
@@ -2570,7 +2570,7 @@ export class ProductionService {
       rawLabel: hss
         ? 'Purchased Hulled Awaiting Sortex (Raw / Awaiting Factory Processing)'
         : nss
-          ? 'Natural Sesame Awaiting Hulling + Sortex'
+          ? 'Natural Sesame Awaiting Cleaning + Hulling + Sortex'
           : 'Raw / Awaiting Factory Processing',
       rawKg,
       wipKg,

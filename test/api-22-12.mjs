@@ -315,6 +315,18 @@ section('rf05', async () => {
   check('failed dispatch left its transfer as DRAFT (rolled back)', fd.status === 'DRAFT', fd.status);
 });
 
+section('rf13', async () => {
+  console.log('\nRF-13 — "Cleaning + Hulling + Sortex" label (logic unchanged)');
+  const runs = (await call(ctx.owner.token, 'GET', '/production/runs')).data;
+  const hs = runs.find((r) => r.processType === 'HULLING_SORTEX');
+  check('fixture: a HULLING_SORTEX run exists', !!hs);
+  if (hs) {
+    const d = await call(ctx.owner.token, 'GET', `/production/runs/${hs.id}`);
+    check('stored process type unchanged (HULLING_SORTEX)', d.data.processType === 'HULLING_SORTEX');
+    check('summary label is "Cleaning + Hulling + Sortex"', d.data.summary.stage2.processType === 'Cleaning + Hulling + Sortex', d.data.summary.stage2.processType);
+  }
+});
+
 section('conc', async () => {
   console.log('\nRF-06 foundation — atomic stock updates under concurrency');
   const { nedra, loc } = ctx;
