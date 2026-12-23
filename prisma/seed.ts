@@ -281,6 +281,9 @@ async function main() {
     { code: 'ROASTED', name: 'Roasted', processingType: 'Roasted' },
     { code: 'TOASTED', name: 'Toasted', processingType: 'Toasted' },
   ]);
+  // 22.12.26 RF-10: roasted finished products (output of roasting runs or direct inward)
+  await upsertProductWithVariants('RNSS', 'Roasted Natural Sesame Seeds');
+  await upsertProductWithVariants('RHSS', 'Roasted Hulled Sesame Seeds');
   await upsertProductWithVariants('CUMIN', 'Cumin Seeds');
   await upsertProductWithVariants('FLAX', 'Flax Seeds');
   await upsertProductWithVariants('AMARANTH', 'Amaranth Seeds');
@@ -304,6 +307,11 @@ async function main() {
   await prisma.product.updateMany({
     data: { allowsFullProcess: false, defaultUnit: 'KG' },
   });
+  await prisma.product.updateMany({
+    where: { code: { in: ['RNSS', 'RHSS'] } },
+    data: { allowsFullProcess: false, allowsSortex: false, category: 'SESAME', defaultUnit: 'KG' },
+  });
+  await prisma.product.updateMany({ where: { code: 'RHSS' }, data: { samplingNormallyApplicable: true } });
   for (const code of ['HSS', 'NSS', 'BSS']) {
     await prisma.product.updateMany({
       where: { code },

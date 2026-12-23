@@ -327,6 +327,19 @@ section('rf13', async () => {
   }
 });
 
+section('rf10', async () => {
+  console.log('\nRF-10 — roasted products RNSS / RHSS');
+  const prods = (await call(ctx.owner.token, 'GET', '/masters/products')).data;
+  for (const [code, name] of [['RNSS', 'Roasted Natural Sesame Seeds'], ['RHSS', 'Roasted Hulled Sesame Seeds']]) {
+    const p = prods.find((x) => x.code === code);
+    check(`${code} exists, active, named "${name}"`, p && p.isActive && p.name === name, p);
+    check(`${code} has a NORMAL variant (selectable in contracts)`, p && (p.variants || []).some((v) => v.code === 'NORMAL'), p?.variants);
+    check(`${code} is a separate product from NSS / HSS`, p && !['NSS', 'HSS'].includes(p.code));
+  }
+  const thss = prods.find((x) => x.code === 'THSS');
+  check('legacy THSS left untouched (inactive)', !thss || thss.isActive === false);
+});
+
 section('conc', async () => {
   console.log('\nRF-06 foundation — atomic stock updates under concurrency');
   const { nedra, loc } = ctx;
