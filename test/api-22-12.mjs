@@ -141,6 +141,40 @@ section('rf01', async () => {
   check('Owner sees all locations', new Set((oBal.data || []).map((b) => b.locationId)).size >= 2, oBal.status);
 });
 
+section('rf04', async () => {
+  console.log('\nRF-04 — location-wise inventory logs');
+  const { owner, bhr, nedra, loc } = ctx;
+  const touches = (row, l) =>
+    (row.sourceLocationId === l && row.quantityOutKg > 0) || (row.destLocationId === l && row.quantityInKg > 0);
+  const nl = await call(nedra.token, 'GET', '/production/inventory/ledger?take=500');
+  check('Nedra log loads', nl.status === 200, nl.status);
+  check('Nedra log: every row moved stock at Nedra', nl.data.length > 0 && nl.data.every((r) => touches(r, loc.NEDRA)), nl.data?.filter((r) => !touches(r, loc.NEDRA)).map((r) => r.txnType));
+  check('Nedra log: no in-transit rows', nl.data.every((r) => r.stockCategory !== 'STOCK_IN_TRANSIT'));
+  const byp = await call(nedra.token, 'GET', `/production/inventory/ledger?locationId=${loc.BHRAMANWADA}`);
+  check('Nedra API bypass: ledger?locationId=BHRAMANWADA → 403', byp.status === 403, byp.status);
+
+  const transfers = (await call(owner.token, 'GET', '/production/transfers')).data || [];
+  const pendingIn = transfers.filter((t) => t.destLocationId === loc.NEDRA && ['IN_TRANSIT', 'DISPATCHED'].includes(t.status));
+  const received = transfers.filter((t) => t.destLocationId === loc.NEDRA && t.status === 'RECEIVED');
+  check('fixture: at least one pending incoming transfer to Nedra', pendingIn.length > 0);
+  for (const t of pendingIn) {
+    check(`Nedra log excludes pending incoming ${t.transferNumber}`, !nl.data.some((r) => r.referenceId === t.id), nl.data.filter((r) => r.referenceId === t.id).map((r) => r.txnType));
+  }
+  for (const t of received) {
+    check(`Nedra log includes accepted ${t.transferNumber} (transfer in)`, nl.data.some((r) => r.referenceId === t.id && r.txnType === 'PLANT_TRANSFER_IN'));
+  }
+  const bl = await call(bhr.token, 'GET', `/production/inventory/ledger?take=500&locationId=${loc.BHRAMANWADA}`);
+  for (const t of pendingIn.filter((x) => x.sourceLocationId === loc.BHRAMANWADA)) {
+    check(`Bhramanwada log shows dispatch of ${t.transferNumber}`, bl.data.some((r) => r.referenceId === t.id && r.txnType === 'PLANT_TRANSFER_OUT' && r.quantityOutKg > 0));
+  }
+  check('Bhramanwada log: every row moved stock at Bhramanwada', bl.data.every((r) => touches(r, loc.BHRAMANWADA)));
+  const nssId = ((await call(owner.token, 'GET', '/production/inventory/by-product')).data || []).find((p) => p.productCode === 'NSS')?.productId;
+  const det = await call(nedra.token, 'GET', `/production/inventory/products/${nssId}/detail`);
+  check('Nedra product-detail log excludes pending incoming transfers', pendingIn.every((t) => !det.data.ledger.some((r) => r.referenceId === t.id)));
+  const ol = await call(owner.token, 'GET', '/production/inventory/ledger?take=500');
+  check('Owner consolidated log has more rows than Nedra log', ol.data.length > nl.data.length, { owner: ol.data.length, nedra: nl.data.length });
+});
+
 section('conc', async () => {
   console.log('\nRF-06 foundation — atomic stock updates under concurrency');
   const { nedra, loc } = ctx;

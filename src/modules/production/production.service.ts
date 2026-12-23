@@ -480,9 +480,30 @@ export class ProductionService {
     });
   }
 
-  getLedger(query: { productId?: string; take?: number }) {
+  /**
+   * 22.12.26 RF-04: ledger rows that belong to one location's log.
+   * A row counts for a location only where stock actually moved there: quantity out of the
+   * source or quantity into the destination. A transfer-out row carries the destination for
+   * information only, so it must not appear in the receiver's log before acceptance, and the
+   * STOCK_IN_TRANSIT bookkeeping rows are never part of a location's log.
+   */
+  private ledgerLocationWhere(locationId: string): Prisma.InventoryLedgerEntryWhereInput {
+    return {
+      stockCategory: { not: StockCategory.STOCK_IN_TRANSIT },
+      OR: [
+        { sourceLocationId: locationId, quantityOutKg: { gt: 0 } },
+        { destLocationId: locationId, quantityInKg: { gt: 0 } },
+      ],
+    };
+  }
+
+  getLedger(query: { productId?: string; locationId?: string; take?: number }, user?: JwtPayload) {
+    const locationId = this.access.resolveViewLocation(user, query.locationId);
     return this.prisma.inventoryLedgerEntry.findMany({
-      where: { ...(query.productId ? { productId: query.productId } : {}) },
+      where: {
+        ...(query.productId ? { productId: query.productId } : {}),
+        ...(locationId ? this.ledgerLocationWhere(locationId) : {}),
+      },
       include: {
         product: true,
         sourceLocation: true,
@@ -490,7 +511,7 @@ export class ProductionService {
         createdBy: { select: { id: true, name: true } },
       },
       orderBy: { createdAt: 'desc' },
-      take: query.take ?? 100,
+      take: Math.min(Math.max(query.take ?? 100, 1), 500),
     });
   }
 
@@ -2811,11 +2832,7 @@ export class ProductionService {
     const ledger = await this.prisma.inventoryLedgerEntry.findMany({
       where: {
         productId,
-        ...(locationId
-          ? {
-              OR: [{ sourceLocationId: locationId }, { destLocationId: locationId }],
-            }
-          : {}),
+        ...(locationId ? this.ledgerLocationWhere(locationId) : {}),
       },
       include: {
         sourceLocation: true,

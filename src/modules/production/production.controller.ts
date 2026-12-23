@@ -154,8 +154,13 @@ export class ProductionController {
 
   @Roles(...READ_ROLES)
   @Get('inventory/ledger')
-  ledger(@Query('productId') productId?: string) {
-    return this.production.getLedger({ productId });
+  ledger(
+    @Query('productId') productId: string | undefined,
+    @Query('locationId') locationId: string | undefined,
+    @Query('take') take: string | undefined,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.production.getLedger({ productId, locationId, take: take ? parseInt(take, 10) || undefined : undefined }, user);
   }
 
   @Roles(...READ_ROLES)
