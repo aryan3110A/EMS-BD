@@ -736,7 +736,10 @@ export class ProductionService {
     return this.prisma.inventoryLedgerEntry.findMany({
       where: {
         ...(query.productId ? { productId: query.productId } : {}),
-        ...(locationId ? this.ledgerLocationWhere(locationId) : {}),
+        // Transit bookkeeping rows are never shown as stock movements (consolidated view too).
+        ...(locationId
+          ? this.ledgerLocationWhere(locationId)
+          : { stockCategory: { not: StockCategory.STOCK_IN_TRANSIT } }),
       },
       include: {
         product: true,
@@ -3390,7 +3393,9 @@ export class ProductionService {
     const ledger = await this.prisma.inventoryLedgerEntry.findMany({
       where: {
         productId,
-        ...(locationId ? this.ledgerLocationWhere(locationId) : {}),
+        ...(locationId
+          ? this.ledgerLocationWhere(locationId)
+          : { stockCategory: { not: StockCategory.STOCK_IN_TRANSIT } }),
       },
       include: {
         sourceLocation: true,

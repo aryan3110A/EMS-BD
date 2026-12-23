@@ -150,6 +150,8 @@ section('rf04', async () => {
   check('Nedra log loads', nl.status === 200, nl.status);
   check('Nedra log: every row moved stock at Nedra', nl.data.length > 0 && nl.data.every((r) => touches(r, loc.NEDRA)), nl.data?.filter((r) => !touches(r, loc.NEDRA)).map((r) => r.txnType));
   check('Nedra log: no in-transit rows', nl.data.every((r) => r.stockCategory !== 'STOCK_IN_TRANSIT'));
+  const all = await call(owner.token, 'GET', '/production/inventory/ledger?take=500');
+  check('consolidated log (all locations): no in-transit bookkeeping rows', all.status === 200 && all.data.length > 0 && all.data.every((r) => r.stockCategory !== 'STOCK_IN_TRANSIT'), all.data?.filter((r) => r.stockCategory === 'STOCK_IN_TRANSIT').length);
   const byp = await call(nedra.token, 'GET', `/production/inventory/ledger?locationId=${loc.BHRAMANWADA}`);
   check('Nedra API bypass: ledger?locationId=BHRAMANWADA → 403', byp.status === 403, byp.status);
 
