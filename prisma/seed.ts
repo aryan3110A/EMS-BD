@@ -371,12 +371,15 @@ async function main() {
   const hullingTypes = [
     { code: 'HUL-REJ1', nameEn: 'Rejection 1' },
     { code: 'HUL-REJ2', nameEn: 'Rejection 2' },
-    { code: 'HUL-UDTU', nameEn: 'Udtu' },
+    { code: 'HUL-UDTU', nameEn: 'Udelu' },
     { code: 'HUL-MATI', nameEn: 'Barik' },
     { code: 'HUL-POWDER', nameEn: 'Powder' },
-    { code: 'HUL-PATHTHAR', nameEn: 'Paththar Maal' },
-    { code: 'HUL-KODI', nameEn: 'Kodi' },
-    { code: 'HUL-NADI', nameEn: 'Nadi Maal' },
+    { code: 'HUL-PATHTHAR', nameEn: 'Paathar Maal' },
+    { code: 'HUL-KODI', nameEn: 'Jado Maal' },
+    { code: 'HUL-NADI', nameEn: 'Fotri' },
+    { code: 'HUL-GALO', nameEn: 'Galo Maal' },
+    { code: 'HUL-BHUSI', nameEn: 'Bhusi' },
+    { code: 'HUL-MAATI', nameEn: 'Maati' },
   ];
   for (const [i, t] of hullingTypes.entries()) {
     await prisma.wastageType.upsert({
