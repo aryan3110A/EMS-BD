@@ -196,6 +196,9 @@ export const LedgerTxnType = {
   RECLASSIFICATION: 'RECLASSIFICATION',
   /** 22.12.26 RF-09: roasting loss (input − actual roasted output) written off from WIP */
   ROASTING_LOSS: 'ROASTING_LOSS',
+  /** Stage weight difference written off (or added) at finalisation */
+  PROCESS_LOSS: 'PROCESS_LOSS',
+  PROCESS_GAIN: 'PROCESS_GAIN',
   /** 22.12.26 RF-07/08: stock sold locally (no contract) */
   LOCAL_SALE: 'LOCAL_SALE',
 } as const;
