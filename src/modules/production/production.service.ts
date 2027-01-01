@@ -32,6 +32,7 @@ import {
 } from '../../common/constants/production.constants';
 import { NotificationService } from '../../common/services/notification.service';
 import { stageWastageProductId } from './stage-wastage-product';
+import { wipDifferences } from './wip-difference';
 import { InventoryLedgerService } from './inventory-ledger.service';
 import { ProductionAuditService } from './production-audit.service';
 import { LocationAccessService } from './location-access.service';
@@ -2077,7 +2078,44 @@ export class ProductionService {
         ? StockCategory.WIP_CLEANING
         : StockCategory.WIP_HULLING;
 
+    const stageWaste = (stage: string) =>
+      wastageLines
+        .filter((l) => l.stage === stage)
+        .reduce((s, l) => s + l.quantityKg, 0);
+
     await this.tx(async (tx) => {
+      // One finalisation per run: a second click waits here, then is refused
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'FINALISE-' + runId}))`;
+      const current = await tx.productionRun.findUnique({
+        where: { id: runId },
+        select: { finalisedAt: true },
+      });
+      if (current?.finalisedAt) {
+        throw new BadRequestException('Production already finalised');
+      }
+
+      // Write off each stage's weight difference so nothing stays behind in WIP.
+      // Done first so that a gain is in WIP before wastage and output move out.
+      for (const diff of wipDifferences(
+        run,
+        stageWaste(WastageStage.CLEANING),
+        stageWaste(WastageStage.HULLING),
+      )) {
+        const loss = diff.kg > 0;
+        await this.ledger.postTxn(tx, {
+          txnType: loss ? LedgerTxnType.PROCESS_LOSS : LedgerTxnType.PROCESS_GAIN,
+          productId: run.productId,
+          stockCategory: diff.stockCategory,
+          ...(loss
+            ? { sourceLocationId: run.plantId, quantityOutKg: diff.kg }
+            : { destLocationId: run.plantId, quantityInKg: -diff.kg }),
+          referenceType: 'PRODUCTION_RUN',
+          referenceId: runId,
+          remarks: `${run.productionNumber}: weight ${loss ? 'loss' : 'gain'}`,
+          createdById: user.sub,
+        });
+      }
+
       await tx.productionWastageDisposition.deleteMany({ where: { productionRunId: runId } });
       const nextWlNumber = await this.createNumberAllocator('WL', 'wastage', tx);
 
