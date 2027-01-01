@@ -526,6 +526,11 @@ export class ProductionService {
         'This inward has already been used in production, so product, quantity and location cannot be changed. Date, truck, party, price and remarks can still be edited.',
       );
     }
+    if (stockChanged && cur.status === 'CLEARED') {
+      throw new BadRequestException(
+        'The stock of this inward was cleared, so product, quantity and location cannot be changed.',
+      );
+    }
     // RF-11: roasted inwards hold finished stock in a lot; it may only be corrected while untouched.
     const [curProduct, nextProduct] = await Promise.all([
       this.prisma.product.findUnique({ where: { id: cur.productId } }),
