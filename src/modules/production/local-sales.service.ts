@@ -135,7 +135,12 @@ export class LocalSalesService {
     const raw: unknown[] = [];
     for (const b of rawBalances) {
       const inwards = await this.prisma.rawMaterialInward.findMany({
-        where: { productId: b.productId, locationId: b.locationId },
+        // CLEARED = old stock written off (scripts/clear-location-stock.ts)
+        where: {
+          productId: b.productId,
+          locationId: b.locationId,
+          status: { not: 'CLEARED' },
+        },
         orderBy: { inwardDate: 'desc' },
         take: 100,
       });
@@ -266,7 +271,8 @@ export class LocalSalesService {
       if (
         !row ||
         row.productId !== product.id ||
-        row.locationId !== location.id
+        row.locationId !== location.id ||
+        row.status === 'CLEARED'
       ) {
         throw new BadRequestException(
           'The selected lot does not belong to this product and location.',

@@ -31,6 +31,7 @@ import {
   toKg,
 } from '../../common/constants/production.constants';
 import { NotificationService } from '../../common/services/notification.service';
+import { stageWastageProductId } from './stage-wastage-product';
 import { InventoryLedgerService } from './inventory-ledger.service';
 import { ProductionAuditService } from './production-audit.service';
 import { LocationAccessService } from './location-access.service';
@@ -523,6 +524,11 @@ export class ProductionService {
     if (stockChanged && cur.inputs.length > 0) {
       throw new BadRequestException(
         'This inward has already been used in production, so product, quantity and location cannot be changed. Date, truck, party, price and remarks can still be edited.',
+      );
+    }
+    if (stockChanged && cur.status === 'CLEARED') {
+      throw new BadRequestException(
+        'The stock of this inward was cleared, so product, quantity and location cannot be changed.',
       );
     }
     // RF-11: roasted inwards hold finished stock in a lot; it may only be corrected while untouched.
@@ -2081,10 +2087,17 @@ export class ProductionService {
         let wastageLotId: string | null = null;
         if (action === WastageDisposition.STORE) {
           const wlNumber = nextWlNumber();
+          // Rejections weighed after hulling are Hulled Sesame, not the NSS input
+          const wasteProductId = await stageWastageProductId(
+            tx,
+            run.processType,
+            run.product,
+            line.stage,
+          );
           const wl = await tx.wastageLot.create({
             data: {
               lotNumber: wlNumber,
-              productId: run.productId,
+              productId: wasteProductId,
               wastageTypeId: line.wastageTypeId,
               locationId: run.plantId,
               quantityKg: line.quantityKg,
@@ -2115,7 +2128,9 @@ export class ProductionService {
           wastageLotId = wl.id;
           await this.ledger.postTxn(tx, {
             txnType: LedgerTxnType.WASTAGE_STORE,
-            productId: run.productId,
+            productId: wasteProductId,
+            fromProductId: run.productId, // WIP is still held as the input product
+            toProductId: wasteProductId,
             stockCategory: lineWip,
             locationId: run.plantId,
             fromCategory: lineWip,
