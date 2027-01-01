@@ -25,6 +25,7 @@ import {
   WastageStage,
   toKg,
 } from '../../common/constants/production.constants';
+import { stageWastageProductId } from './stage-wastage-product';
 import { InventoryLedgerService } from './inventory-ledger.service';
 import { ProductionAuditService } from './production-audit.service';
 import {
@@ -426,10 +427,19 @@ export class JobWorkService {
           });
         } else if (line.returnCategory === JobWorkReturnCategory.WASTAGE && line.wastageTypeId) {
           const wlNumber = nextWlLot();
+          const wastageType = await tx.wastageType.findUniqueOrThrow({
+            where: { id: line.wastageTypeId },
+          });
+          const wasteProductId = await stageWastageProductId(
+            tx,
+            jw.processType,
+            jw.product,
+            wastageType.stage,
+          );
           await tx.wastageLot.create({
             data: {
               lotNumber: wlNumber,
-              productId: jw.productId,
+              productId: wasteProductId,
               wastageTypeId: line.wastageTypeId,
               locationId: dto.receivingLocationId,
               quantityKg: qtyKg,
@@ -442,7 +452,7 @@ export class JobWorkService {
           });
           await this.ledger.postTxn(tx, {
             txnType: LedgerTxnType.JOB_WORK_INWARD_WASTAGE,
-            productId: jw.productId,
+            productId: wasteProductId,
             stockCategory: StockCategory.WASTAGE_INVENTORY,
             destLocationId: dto.receivingLocationId,
             quantityInKg: qtyKg,
